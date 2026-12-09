@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1.12.1
+ARG BUILDER_IMAGE
+FROM ${BUILDER_IMAGE} AS build
+ENV PATH="/opt/python/cp312-cp312/bin:${PATH}" \
+    PLATFORM=simu BUILD_UCM_ASU=1 \
+    BUILD_KV_CLIENT_PROVIDER_AIV=0 BUILD_KV_CLIENT_PROVIDER_AICPU=0
+WORKDIR /src
+COPY requirements-build.txt /tmp/requirements-build.txt
+RUN python -m pip install --no-cache-dir --only-binary=:all: -r /tmp/requirements-build.txt
+COPY . .
+ARG CANDIDATE_VERSION
+ARG SOURCE_SHA
+ARG SOURCE_DATE_EPOCH
+# Keep this GCC 14 diagnostic visible without making it fatal for this FAKE build.
+RUN CXXFLAGS="${CXXFLAGS:-} -Wno-error=free-nonheap-object" \
+    python .github/kvclient/build_wheel.py "${CANDIDATE_VERSION}" "${SOURCE_SHA}"
+FROM scratch AS wheel
+COPY --from=build /out/ /

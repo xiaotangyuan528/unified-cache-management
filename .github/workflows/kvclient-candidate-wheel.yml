@@ -1,0 +1,55 @@
+name: KV Client Candidate Wheel
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_version:
+        description: "Candidate version, for example 0.1.0rc2"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-wheel:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3.11.1
+      - name: Build with the KV Client Dockerfile
+        env:
+          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+        run: |
+          set -euo pipefail
+          builder=quay.io/pypa/manylinux_2_28_aarch64
+          digest="$(docker buildx imagetools inspect "$builder:latest" | awk '/^Digest:/ {print $2}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir -p out
+          docker buildx build \
+            --platform linux/arm64 \
+            --file .github/kvclient/Dockerfile.wheel \
+            --build-arg "BUILDER_IMAGE=$builder@$digest" \
+            --build-arg "CANDIDATE_VERSION=$CANDIDATE_VERSION" \
+            --build-arg "SOURCE_SHA=$GITHUB_SHA" \
+            --build-arg "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" \
+            --output type=local,dest=out/wheel \
+            --progress plain .
+      - uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Verify checksum and clean installation
+        run: |
+          set -euo pipefail
+          (cd out/wheel && sha256sum -c SHA256SUMS)
+          python -m venv "$RUNNER_TEMP/kvclient-wheel-env"
+          "$RUNNER_TEMP/kvclient-wheel-env/bin/python" -m pip install out/wheel/*.whl
+          "$RUNNER_TEMP/kvclient-wheel-env/bin/python" -I -c 'import ucm; print(ucm.__file__)'
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: kvclient-candidate-${{ inputs.candidate_version }}-arm64
+          path: out/wheel/
+          if-no-files-found: error
