@@ -10,6 +10,7 @@ ARG UCM_PYTHON_ABI
 ARG UCM_TARGET_PLATFORM_TAG
 ARG UCM_SOURCE_CANN_VERSION
 ARG SOURCE_DATE_EPOCH
+ARG UCM_BUILD_KVCLIENT=0
 
 SHELL ["/bin/bash", "-euxo", "pipefail", "-c"]
 ENV PLATFORM="${UCM_PLATFORM}" \
@@ -78,7 +79,7 @@ RUN python_scripts="$(ucm-python -c \
       export CXXFLAGS="${CXXFLAGS:-} -march=x86-64 -mtune=generic"; \
       export LDFLAGS="-B${baseline_crt_dir}/ ${LDFLAGS:-}"; \
     fi && \
-    ucm-python -m build --no-isolation --wheel \
+    BUILD_UCM_ASU="${UCM_BUILD_KVCLIENT}" ucm-python -m build --no-isolation --wheel \
       --outdir /tmp/ucm-raw-wheel && \
     mapfile -t auditwheel_excludes \
       <.ucm-compact/auditwheel-exclude-patterns.txt && \

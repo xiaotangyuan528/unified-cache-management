@@ -1,0 +1,90 @@
+name: KV Client Candidate Wheel
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_version:
+        description: "Independent Python candidate version, for example 0.1.0rc1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      wheel_version: ${{ steps.plan.outputs.wheel_version }}
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: ./.github/actions/setup-crane
+      - name: Prepare one pinned ARM64 build
+        id: plan
+        env:
+          WHEEL_VERSION: ${{ inputs.candidate_version }}
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r .github/release/requirements.txt
+          builder=quay.io/pypa/manylinux_2_28_aarch64
+          digest="$(crane digest --platform linux/arm64 "$builder:latest")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir -p out/kvclient-plan
+          python .github/release/kvclient_wheel_plan.py "$WHEEL_VERSION" "$builder" "$digest" out/kvclient-plan/release-plan.json
+          echo "wheel_version=$WHEEL_VERSION" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: kvclient-wheel-plan
+          path: out/kvclient-plan/release-plan.json
+          if-no-files-found: error
+
+  wheel:
+    needs: plan
+    uses: ./.github/workflows/_build-wheel.yml
+    with:
+      wheel_id: kvclient-fake-arm64
+      runner: ubuntu-24.04-arm
+      plan_artifact: kvclient-wheel-plan
+      build_kvclient: true
+
+  verify:
+    needs: [plan, wheel]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: ${{ needs.wheel.outputs.wheel_artifact }}
+          path: out/wheel
+      - name: Inspect and install the candidate
+        run: |
+          set -euo pipefail
+          wheel="$(find out/wheel -name '*.whl')"
+          sha256sum "$wheel" | awk '{print $1}' | diff - <(jq -er '.sha256' out/wheel/wheel-result.json)
+          python - "$wheel" <<'PY'
+          from pathlib import PurePosixPath
+          from sys import argv
+          from zipfile import ZipFile
+
+          with ZipFile(argv[1]) as package:
+              names = {PurePosixPath(item).name for item in package.namelist()}
+          missing = {"libkv_client.so", "libkv_transport.so"} - names
+          if missing:
+              raise SystemExit(f"Missing KV Client libraries: {sorted(missing)}")
+          PY
+          python -m venv "$RUNNER_TEMP/kvclient-wheel-env"
+          "$RUNNER_TEMP/kvclient-wheel-env/bin/python" -m pip install "$wheel"
+          "$RUNNER_TEMP/kvclient-wheel-env/bin/python" -I -c 'import ucm; print(ucm.__file__)'
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: kvclient-candidate-${{ needs.plan.outputs.wheel_version }}-arm64
+          path: out/wheel/
+          if-no-files-found: error

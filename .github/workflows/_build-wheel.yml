@@ -16,6 +16,10 @@ on:
         type: string
         required: false
         default: ""
+      build_kvclient:
+        type: boolean
+        required: false
+        default: false
       retention_days:
         type: number
         required: false
@@ -145,6 +149,7 @@ jobs:
               --build-arg "UCM_BUILDER_IMAGE=${builder_image}" \
               --build-arg "UCM_CPU_ARCH=$(jq -r '.cpu_arch' out/wheel-task.json)" \
               --build-arg "UCM_PLATFORM=$(jq -r '.build.platform_arg' out/wheel-task.json)" \
+              --build-arg "UCM_BUILD_KVCLIENT=${{ inputs.build_kvclient && '1' || '0' }}" \
               --build-arg "UCM_PYTHON_VERSION=$(jq -r '.python_version' out/wheel-task.json)" \
               --build-arg "UCM_PYTHON_ABI=$(jq -r '.python_abi' out/wheel-task.json)" \
               --build-arg "UCM_TARGET_PLATFORM_TAG=$(jq -r '.target_platform_tag' out/wheel-task.json)" \
