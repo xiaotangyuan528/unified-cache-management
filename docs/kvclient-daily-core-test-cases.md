@@ -8,12 +8,12 @@
 | --- | --- | --- | --- | --- | --- |
 | TC-01 | 缓存写入与重启回读 | vLLM-Ascend | UCM | DeepSeek-V4.1-Flash | 非逐层（整 Block） |
 | TC-02 | 缓存写入与重启回读 | vLLM-Ascend | UCM | MiniMax-M2.7 | 逐层 |
-| TC-03 | 缓存写入与重启回读 | vLLM-Ascend | Mooncake | DeepSeek-V4.1-Flash | 非逐层（整 Block） |
-| TC-04 | 缓存写入与重启回读 | SGLang | Mooncake | GLM-5.3-Flash | 非逐层（整 Block） |
+| TC-03 | 缓存写入与重启回读 | vLLM-Ascend | Mooncake | GLM-5.3-Flash | 逐层 |
+| TC-04 | 缓存写入与重启回读 | SGLang | Mooncake | DeepSeek-V4.1-Flash | 非逐层（整 Block） |
 | TC-05 | 缓存写入与重启回读 | SGLang | UCM | GLM-5.3 | 逐层 |
 
 - Mooncake 用例初期使用含 KV Client 接入的公开开发仓 `develop`，在报告中固定具体提交。切换到包含同一能力的官仓版本后，重新验证两组。 [Mooncake 开发仓](https://github.com/nrj868/Mooncake/tree/develop)
-- TC-01 与 TC-03 使用相同权重、镜像和引擎版本时，可以共用基础推理预检。缓存测试分别执行，使用各自的空缓存目录或命名空间。
+- 各组独立执行缓存测试，使用各自的空缓存目录或命名空间。
 - 首次接入或更换权重、镜像时，先关闭外部缓存验证模型能启动并回答一条参考问题。模型预检结果单独记录。
 
 ## 统一步骤与通过条件
@@ -38,7 +38,7 @@
 - 写入以 KV Client 完成记录和 FAKE 后端对应新增数据为准。
 - 回读以重启后本次请求的外部命中、KV Client 读取及加载完成为准。使用请求 ID、缓存键、trace 或独占环境中单请求的前后指标差异关联证据。
 - SGLang 的缓存 token 数、聚合命中计数和延迟可辅助分析。外部缓存来源以后端读取及加载证据确认。
-- 对逐层和整 Block 组合分别采集实际执行路径。配置值记录用于追溯，实际读写证据用于验收。
+- 逐层组核对逐层写入及重启后逐层加载完成，整 Block 组核对整 Block 写入及重启后整 Block 回读和加载完成。两种模式都须有 Mooncake 或 UCM 经 KV Client 读写 FAKE 的证据。
 
 ## 每日结果与试跑顺序
 
