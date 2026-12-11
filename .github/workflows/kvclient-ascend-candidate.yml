@@ -1,0 +1,48 @@
+name: KV Client Ascend Candidate
+on:
+  push:
+    tags:
+      - 'kvclient-ascend-*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3.11.1
+      - name: Build and verify the ARM64 Wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#kvclient-ascend-}
+          [[ "$version" =~ ^[0-9]+([.][0-9]+){2}rc[0-9]+$ ]]
+          docker buildx build --platform linux/arm64 -f .github/kvclient/Dockerfile.ascend --build-arg "CANDIDATE_VERSION=$version" --build-arg "SOURCE_SHA=$GITHUB_SHA" --output type=local,dest=out .
+          (cd out && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: kvclient-ascend-candidate
+          path: out/
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: kvclient-ascend-candidate
+          path: out
+      - name: Publish a candidate prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          (cd out && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" out/*.whl out/SHA256SUMS out/wheel-result.json --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$GITHUB_REF_NAME" --notes 'ARM64 Ascend FAKE candidate for daily validation. Runtime acceptance is recorded separately.'
