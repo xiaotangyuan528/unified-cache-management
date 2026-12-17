@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  SDK_SHA: '551b5d95bb8ed256f8a0932814929b34a5812cd0'
+  SDK_SHA: '5e724b99cc4bdfeafbc208b05eea5b5c44465150'
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
