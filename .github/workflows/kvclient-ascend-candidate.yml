@@ -1,13 +1,14 @@
 name: KV Client Ascend Candidate
 on:
   push:
-    tags:
-      - 'kvclient-ascend-*'
+    branches: ['codex/rebuild-kvclient-ascend-0.1.0rc9']
 
 permissions:
   contents: read
 
 env:
+  CANDIDATE_TAG: 'kvclient-ascend-0.1.0rc9'
+  CANDIDATE_COMMIT: 'bacdd5aafde71102e9b1bb5c8ac5dac985d7ee30'
   SDK_SHA: '701d2b63bb624e520b3d1e24c2e08695233bf56a'
 jobs:
   build:
@@ -16,6 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
         with:
+          ref: ${{ env.CANDIDATE_TAG }}
           persist-credentials: false
       - uses: actions/checkout@v4.2.2
         with:
@@ -28,7 +30,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version=${GITHUB_REF_NAME#kvclient-ascend-}
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_COMMIT"
+          version=${CANDIDATE_TAG#kvclient-ascend-}
           [[ "$version" =~ ^[0-9]+([.][0-9]+){2}rc[0-9]+$ ]]
           test "$(git -C sdk rev-parse HEAD)" = "$SDK_SHA"
           mkdir -p sdk/.github/kvclient
@@ -56,4 +59,5 @@ jobs:
         shell: bash
         run: |
           (cd out && sha256sum -c SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" out/*.whl out/SHA256SUMS out/wheel-result.json --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$GITHUB_REF_NAME" --notes 'ARM64 Ascend FAKE candidate for daily validation. Runtime acceptance is recorded separately.'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$CANDIDATE_TAG" --jq '.object.sha')" = "$CANDIDATE_COMMIT"
+          gh release create "$CANDIDATE_TAG" out/*.whl out/SHA256SUMS out/wheel-result.json --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$CANDIDATE_TAG" --notes 'ARM64 Ascend FAKE candidate for daily validation. Runtime acceptance is recorded separately.'
