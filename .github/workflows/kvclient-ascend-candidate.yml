@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  SDK_SHA: '9ab97778d52d349bc8d257a4ab346fe7ebd91959'
+  SDK_SHA: 'd157c5d69c4cba95bdff561d53615cc3b2e6a6b5'
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
@@ -56,4 +56,4 @@ jobs:
         shell: bash
         run: |
           (cd out && sha256sum -c SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" out/*.whl out/SHA256SUMS out/wheel-result.json --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$GITHUB_REF_NAME" --notes 'ARM64 Ascend FAKE candidate for daily validation. Runtime acceptance is recorded separately.'
+          gh release create "$GITHUB_REF_NAME" out/*.whl out/SHA256SUMS out/wheel-result.json --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false --title "$GITHUB_REF_NAME" --notes 'ARM64 Ascend FAKE candidate for daily validation. Runtime acceptance is recorded separately.'
