@@ -69,17 +69,21 @@ void ReleaseDeviceMappedHostMemory(void* mappedAddress, aclrtDrvMemHandle handle
     }
 }
 
-}  // namespace
-
-Status RegisterHostBuffer(void* host, size_t size, void** pDevice)
+Status MapHostBuffer(void* host, size_t size, void** pDevice, [[maybe_unused]] bool alreadyPinned)
 {
     void* device = nullptr;
 #if ASCEND_SUPPORTS_REGISTER_PIN
-    auto ret = aclrtHostRegisterV2(host, size, ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED);
+    // aclrtMallocHost already supplies page-locked memory. PINNED is for pageable buffers.
+    const auto flags =
+        alreadyPinned ? ACL_HOST_REG_MAPPED : (ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED);
+    auto ret = aclrtHostRegisterV2(host, size, flags);
     if (ret != ACL_SUCCESS) [[unlikely]] {
         return Status::Error(StatusCode::INTERNAL_ERROR, std::to_string(ret));
     }
-    if (pDevice) { ret = aclrtHostGetDevicePointer(host, &device, 0); }
+    if (pDevice) {
+        ret = aclrtHostGetDevicePointer(host, &device, 0);
+        if (ret != ACL_SUCCESS) { aclrtHostUnregister(host); }
+    }
 #else
     auto ret = aclrtHostRegister(host, size, ACL_HOST_REGISTER_MAPPED, &device);
 #endif
@@ -88,6 +92,13 @@ Status RegisterHostBuffer(void* host, size_t size, void** pDevice)
     }
     if (pDevice) { *pDevice = device; }
     return Status::OK();
+}
+
+}  // namespace
+
+Status RegisterHostBuffer(void* host, size_t size, void** pDevice)
+{
+    return MapHostBuffer(host, size, pDevice, false);
 }
 
 void UnregisterHostBuffer(void* host) { aclrtHostUnregister(host); }
@@ -200,7 +211,7 @@ std::shared_ptr<void> AscendBuffer::MakeHostMappedDeviceBuffer(size_t size, void
     void* host = AlignUp(allocatedHost, HOST_REGISTER_PAGE_SIZE);
 
     void* device = nullptr;
-    auto status = RegisterHostBuffer(host, size, &device);
+    auto status = MapHostBuffer(host, size, &device, true);
     if (!status.ok()) {
         KV_ERROR("Failed to register host-mapped device memory addr={} size={} status={}", host,
                  size, status.message);
