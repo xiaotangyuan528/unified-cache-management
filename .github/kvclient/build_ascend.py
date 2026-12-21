@@ -1,11 +1,22 @@
 """Build the ARM64 Ascend FAKE candidate and write its download manifest."""
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from zipfile import ZipFile
+
+
+def check_registration(archive):
+    # Validate the shipped shared object, even if a packaging backend ignores the CMake setting.
+    native = archive.read("ucm/store/asu/libkv_transport.so")
+    if (native[:4] != b"\x7fELF" or b"\0aclrtHostRegister\0" not in native
+            or b"\0aclrtHostRegisterV2\0" in native):
+        raise ValueError("Expected the Ascend host mapping path built with ASCEND_SUPPORTS_REGISTER_PIN=OFF")
+    print("VERIFIED libkv_transport.so uses aclrtHostRegister", flush=True)
 
 
 def main(version, source):
@@ -25,12 +36,21 @@ def main(version, source):
     version_file.write_text(updated, encoding="utf-8")
     out = Path("/out")
     out.mkdir()
-    subprocess.run([sys.executable, "-m", "build", "--no-isolation", "--wheel", "--outdir", str(out)], check=True)
+    # setup.py does not consume CMAKE_ARGS. Use CMake's initial toolchain file in a fresh build.
+    # Only this isolated candidate build changes the cache option. Leave the upstream sources intact.
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "a5.cmake"
+        config.write_text('set(ASCEND_SUPPORTS_REGISTER_PIN OFF CACHE BOOL "Use host mapping" FORCE)\n',
+                          encoding="utf-8")
+        env = dict(os.environ, CMAKE_TOOLCHAIN_FILE=str(config))
+        subprocess.run([sys.executable, "-m", "build", "--no-isolation", "--wheel", "--outdir", str(out)],
+                       env=env, check=True)
     wheel, = out.glob("*.whl")
     expected = f"uc_manager_kvclient_fake-{version}-cp312-cp312-linux_aarch64.whl"
     if wheel.name != expected:
         raise ValueError(f"Expected {expected}, got {wheel.name}")
     with ZipFile(wheel) as archive:
+        check_registration(archive)
         found = {name.rsplit("/", 1)[-1] for name in archive.namelist()}
     missing = {"libasustore.so", "libkv_client.so", "libkv_transport.so"} - found
     if missing:

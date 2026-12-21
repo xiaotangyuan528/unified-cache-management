@@ -56,4 +56,4 @@ jobs:
         shell: bash
         run: |
           (cd out && sha256sum -c SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" out/*.whl out/SHA256SUMS out/wheel-result.json --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$GITHUB_REF_NAME" --notes 'ARM64 Ascend FAKE candidate for daily validation. Runtime acceptance is recorded separately.'
+          gh release create "$GITHUB_REF_NAME" out/*.whl out/SHA256SUMS out/wheel-result.json --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$GITHUB_REF_NAME" --notes 'A5 Ascend FAKE candidate. Upstream SDK 9ab97778d52d349bc8d257a4ab346fe7ebd91959 (same as rc11). Build option ASCEND_SUPPORTS_REGISTER_PIN=OFF. Unmodified KV Client sources. Device acceptance is recorded separately.'
