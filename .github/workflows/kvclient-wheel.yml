@@ -1,0 +1,671 @@
+# One v1 build per target. This workflow does not call UCM's release workflows.
+name: KV Client Wheel
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+  # The reviewed fork branch can exercise the real builder before this workflow
+  # is installed on the default branch. This event can only produce an artifact.
+  push:
+    branches: [codex/kvclient-wheel-fake]
+    paths: [.github/workflows/kvclient-wheel.yml]
+  schedule:
+    - cron: '0 18 * * *'  # 02:00 Asia/Shanghai
+  workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        description: Source and delivery (nightly also requires opt-in on the default branch)
+        required: true
+        default: preview
+        options: [preview, pr-head, nightly]
+      pr_number:
+        description: PR number for pr-head only
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kvclient-wheel-${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.target == 'nightly')) && 'nightly' || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  KVCLIENT_BASE_VERSION: '0.1.0'
+  # ARM64 child digest of quay.io/ascend/manylinux:9.1.0-910b-manylinux_2_34-py3.12.
+  # Installation uses a separate pristine container and venv from the same CANN baseline.
+  CANN_IMAGE: quay.io/ascend/manylinux@sha256:7f4a0c0454393a99b696b7b941ae855a97928a470a659b4c0159c25bc54aa00f
+
+jobs:
+  plan:
+    if: >-
+      (github.event_name != 'push' || github.repository == 'xiaotangyuan528/unified-cache-management') &&
+      (github.event_name != 'issue_comment' ||
+       (github.event.issue.pull_request && startsWith(github.event.comment.body, '/kvclient-build')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      build: ${{ steps.resolve.outputs.build }}
+      spec: ${{ steps.resolve.outputs.spec }}
+      name: ${{ steps.resolve.outputs.name }}
+    steps:
+      - name: Resolve trusted source, version and event boundaries
+        id: resolve
+        shell: python3 -I {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          import datetime as dt
+          import json, os, re, subprocess
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+
+          env = os.environ
+          event = env["GITHUB_EVENT_NAME"]
+          data = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
+          repo = env["GITHUB_REPOSITORY"]
+          upstream = "ModelEngine-Group/unified-cache-management"
+          root = "repos/" + repo
+          run = int(env["GITHUB_RUN_ID"])
+          attempt = int(env["GITHUB_RUN_ATTEMPT"])
+          dispatch = data.get("inputs") or {}
+          target = dispatch.get("target", "")
+          base = env["KVCLIENT_BASE_VERSION"]
+          default = "refs/heads/" + data["repository"]["default_branch"]
+
+          def require(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+
+          def api(path, pages=False):
+              args = ["gh", "api", path]
+              if pages:
+                  args += ["--paginate", "--slurp"]
+              out = json.loads(subprocess.check_output(args))
+              return [row for page in out for row in page] if pages else out
+
+          def output(key, value):
+              with open(env["GITHUB_OUTPUT"], "a") as output_file:
+                  print(f"{key}={value}", file=output_file)
+
+          def skip(reason):
+              print(reason)
+              output("build", "false")
+              raise SystemExit(0)
+
+          def require_write(*actors):
+              for login in set(actors):
+                  require(re.fullmatch(r"[\w.-]+(?:\[bot\])?", login), "Invalid login")
+                  access = api(f"{root}/collaborators/{login}/permission")["permission"]
+                  require(access in ("write", "maintain", "admin"), "Write permission required")
+
+          def relevant(path):
+              return path.startswith(("kv_semantics/", "ucm/", "cmake/", ".github/release/",
+                                      ".github/actions/", ".github/workflows/")) or path in {
+                  "CMakeLists.txt", "MANIFEST.in", "setup.py", "pyproject.toml", "version.ini",
+                  "requirements-build.txt", "ucm_patch.pth", "README.md", "LICENSE",
+                  "scripts/materialize_version.py",
+              }
+
+          require(re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", base), "Bad base version")
+          pr_data = {}
+          tag = date = sequence = None
+          if event == "pull_request" or event == "issue_comment" or target == "pr-head":
+              kind = "pr"
+              if event == "pull_request":
+                  pr = data["pull_request"]
+                  if pr["draft"]:
+                      skip("Draft PR: deferred until ready_for_review")
+                  number = int(data["number"])
+                  require(pr["base"]["ref"] == "develop" and pr["base"]["repo"]["full_name"] == repo,
+                          "Wrong PR target")
+                  # If GitHub truncates the list or the PR has moved, conservatively build.
+                  if pr.get("changed_files", 3001) <= 3000:
+                      files = api(f"{root}/pulls/{number}/files?per_page=100", True)
+                      latest = api(f"{root}/pulls/{number}")
+                      same = all(pr[k]["sha"] == latest[k]["sha"] for k in ("head", "base"))
+                      if same and len(files) == pr["changed_files"] and files and not any(
+                          relevant(f["filename"]) or relevant(f.get("previous_filename", "")) for f in files
+                      ):
+                          skip("No native build inputs changed")
+                  mode, sha, src = "merge", env["GITHUB_SHA"], repo
+                  branch = f"refs/pull/{number}/merge"
+                  require(env["GITHUB_REF"] == branch and sha != pr["head"]["sha"], "Merge commit required")
+              else:
+                  require(env["GITHUB_REF"] == default, "PR rebuild must use the default branch workflow")
+                  if event == "issue_comment":
+                      comment = data["comment"]
+                      require(comment["body"].strip() == "/kvclient-build wheel profile=ascend-arm64-cp312",
+                              "Expected /kvclient-build wheel profile=ascend-arm64-cp312")
+                      number = data["issue"]["number"]
+                      actor = comment["user"]["login"]
+                  else:
+                      require(re.fullmatch(r"[1-9]\d*", dispatch["pr_number"]), "Expected a PR number")
+                      number = int(dispatch["pr_number"])
+                      actor = env["GITHUB_ACTOR"]
+                  require_write(actor, env["GITHUB_ACTOR"], env["TRIGGERING_ACTOR"])
+                  pr = api(f"{root}/pulls/{number}")
+                  require(pr["state"] == "open" and not pr["draft"] and pr["base"]["ref"] == "develop"
+                          and pr["base"]["repo"]["full_name"] == repo, "Expected an open, ready develop PR")
+                  mode, sha, src = "head", pr["head"]["sha"], pr["head"]["repo"]["full_name"]
+                  branch = pr["head"]["ref"]
+              pr_data = dict(pr_number=number, pr_repository=repo, pr_mode=mode, base_sha=pr["base"]["sha"],
+                             head_repository=pr["head"]["repo"]["full_name"], head_sha=pr["head"]["sha"])
+              version = f"{base}.dev0+pr.{number}.{mode}.g{sha[:12]}"
+              label = f"pr-{number}-{mode}"
+          else:
+              src, branch = upstream, "develop"
+              require(not dispatch.get("pr_number"), "Unexpected PR number")
+              if event == "push":
+                  # Pin only this branch smoke test. New previews and nightly runs resolve develop live.
+                  sha = "1e3097aa2f336dd981ebce64b999337cc889b1ce"
+                  delta = api(f"{root}/compare/{sha}..." + env["GITHUB_SHA"])
+                  require(delta["merge_base_commit"]["sha"] == sha and
+                          [(f["filename"], f["status"]) for f in delta["files"]] ==
+                          [(".github/workflows/kvclient-wheel.yml", "added")], "Unexpected fork delta")
+              else:
+                  require(event == "schedule" or target in ("preview", "nightly"), "Unknown event")
+                  sha = api(f"repos/{upstream}/branches/develop")["commit"]["sha"]
+              if event == "schedule" or target == "nightly":
+                  require(env["GITHUB_REF"] == default, "Nightly requires the default branch")
+                  kind = "nightly"
+                  created = api(f"{root}/actions/runs/{run}")["created_at"]
+                  date = dt.datetime.fromisoformat(created.replace("Z", "+00:00")).astimezone(
+                      ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+                  prefix = "kvclient-nightly/develop-" + date
+                  tags = {t["name"] for t in api(root + "/tags?per_page=100", True)}
+                  tags.update(r["tag_name"] for r in api(root + "/releases?per_page=100", True))
+                  used = [int(m[1] or 1) for t in tags if (m := re.fullmatch(prefix + r"(?:-(\d+))?", t))]
+                  sequence = max(used, default=0) + 1
+                  require(sequence <= 999, "Daily sequence exhausted")
+                  tag = prefix if sequence == 1 else f"{prefix}-{sequence}"
+                  version = f"{base}.dev{date}{sequence:03d}+develop"
+                  label = f"nightly-{date}-{sequence}"
+              else:
+                  label = kind = "preview"
+                  version = f"{base}.dev0+preview.g{sha[:12]}.r{run}.a{attempt}"
+
+          require(re.fullmatch("[0-9a-f]{40}", sha), "Invalid source SHA")
+          require(re.fullmatch("[0-9a-f]{40}", env["WORKFLOW_SHA"]), "Invalid workflow SHA")
+          digest = env["CANN_IMAGE"].split("@")[1]
+          spec = dict(schema_version=2, distribution="uc-manager-kvclient-fake", version=version,
+                      build_type=kind, tag=tag, business_date=date, sequence=sequence,
+                      source_repository=src, source_branch=branch, source_sha=sha,
+                      workflow_repository=repo, workflow_file=".github/workflows/kvclient-wheel.yml",
+                      workflow_sha=env["WORKFLOW_SHA"], run_id=run, run_attempt=attempt,
+                      runtime="ascend", platform="linux_aarch64", chip="A2", python_abi="cp312",
+                      cann="9.1.0", builder_digest=digest, runtime_digest=digest, backend="FAKE",
+                      providers={"compiled": ["FAKE"], "validated": []}, **pr_data)
+          output("spec", json.dumps(spec, separators=(",", ":")))
+          output("name", f"kvclient-{label}-{sha[:12]}-a2-arm64-cp312-{run}")
+          output("build", "true")
+          print(kind, sha, version, tag)
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+      manifest: ${{ steps.seal.outputs.manifest }}
+    env:
+      SPEC: ${{ needs.plan.outputs.spec }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ fromJSON(needs.plan.outputs.spec).source_repository }}
+          ref: ${{ fromJSON(needs.plan.outputs.spec).source_sha }}
+          path: sdk
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify checkout and native CANN builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git -C sdk rev-parse HEAD)" = "$(jq -r .source_sha <<<"$SPEC")"
+          test -z "$(git -C sdk status --porcelain)"
+          mkdir -p out audit
+          df -h .
+          docker pull --platform linux/arm64 "$CANN_IMAGE"
+          test "$(docker image inspect --format '{{.Architecture}}' "$CANN_IMAGE")" = arm64
+          echo "SOURCE_DATE_EPOCH=$(git -C sdk log -1 --format=%ct)" >>"$GITHUB_ENV"
+      - name: Build v1 once and audit the five native targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i --platform linux/arm64 --entrypoint /bin/bash \
+            --mount "type=bind,src=$PWD/sdk,dst=/src,readonly" \
+            --mount "type=bind,src=$PWD/out,dst=/out" \
+            --mount "type=bind,src=$PWD/audit,dst=/audit" \
+            -e SOURCE_DATE_EPOCH -e SPEC "$CANN_IMAGE" -s <<'BUILD'
+          set -euo pipefail
+          umask 022
+          cd "$(mktemp -d)"
+          cp -a --no-preserve=ownership /src/. .
+          export PLATFORM=ascend UCM_BUILD_CPU_ARCH=arm64 UCM_MAJOR_VERSION=1 BUILD_UCM_ASU=1
+          export BUILD_KV_CLIENT_PROVIDER_AICPU=0 BUILD_KV_CLIENT_PROVIDER_AIV=0
+          export ENABLE_SPARSE=false UCM_ENABLE_MINDIE=0 ENABLE_GDR=0
+          export CMAKE_GENERATOR="Unix Makefiles" VERBOSE=1
+          export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_BREAK_SYSTEM_PACKAGES=1
+          python3.12 -m pip install --no-cache-dir --only-binary=:all: -r requirements-build.txt pyelftools==0.32
+          python3.12 .github/release/check-builder-cann.py verify --expected 9.1.0
+          python3.12 -V
+          c++ --version
+          if ! python3.12 -m build --no-isolation --wheel --outdir /tmp/raw > /audit/build.log 2>&1; then
+            grep -m 4 -E 'error:|CMake Error|fatal:|^ERROR' /audit/build.log || true
+            tail -n 50 /audit/build.log
+            exit 1
+          fi
+          python3.12 -I - <<'WHEEL'
+          import copy, hashlib, io, json, os, re, shutil
+          from pathlib import Path, PurePosixPath
+          from elftools.elf.elffile import ELFFile
+          from wheel.wheelfile import WheelFile
+
+          def check(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+              print("OK", message)
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+          spec = json.loads(os.environ["SPEC"])
+          libs = ("libkv_client.so", "libkv_transport.so", "libkv_metrics.so",
+                  "libasustore.so", "libkv_metrics_ucm_adapter.so")
+          audit = Path("/audit")
+          trees = list(Path("build").glob("temp.*/v*/CMakeCache.txt"))
+          check(len(trees) == 1 and trees[0].parent.name == "v1", "one CMake v1 build tree")
+          tree = trees[0].parent
+          for evidence in ("CMakeCache.txt", "compile_commands.json", "install_manifest_ucm.txt"):
+              shutil.copyfile(tree / evidence, audit / evidence)
+          cache = dict(re.findall(r"^(\w+):\w+=(.*)$", trees[0].read_text(), re.M))
+          for k, v in dict(UCM_MAJOR_VERSION="", RUNTIME_ENVIRONMENT="ascend", BUILD_UCM_ASU="ON",
+                           BUILD_UNIT_TESTS="OFF", BUILD_KV_CLIENT_PROVIDER_FAKE="ON",
+                           BUILD_KV_CLIENT_PROVIDER_AICPU="OFF", BUILD_KV_CLIENT_PROVIDER_AIV="OFF",
+                           ASCEND_SUPPORTS_REGISTER_PIN="ON").items():
+              check(cache.get(k) == v, f"{k}={v}, observed {cache.get(k)!r}")
+          log = (audit / "build.log").read_text(errors="replace").splitlines()
+          install = (tree / "install_manifest_ucm.txt").read_text().splitlines()
+          links = [line for line in log if " -shared " in line and " -o " in line]
+          for lib in libs:
+              matches = [line for line in links if re.search(r" -o (?:\S*/)?" + re.escape(lib) + r"(?:\s|$)", line)]
+              check(len(matches) == 1, f"{lib} link_count={len(matches)} (expected 1)")
+              check(sum(p.endswith("/ucm/store/asu/" + lib) for p in install) == 1, f"{lib} installed once")
+              check("libumc.a" not in matches[0] and "libhccp_kv_over_roce" not in matches[0], f"{lib} public inputs")
+          commands = json.loads((tree / "compile_commands.json").read_text())
+          for directory in ("kv_semantics/src/common/runtime/ascend", "ucm/shared/trans/ascend"):
+              src = Path(directory, "ascend_buffer.cc").resolve()
+              cc = [c["command"] for c in commands if Path(c["file"]).resolve() == src]
+              check(len(cc) == 1 and "-DASCEND_SUPPORTS_REGISTER_PIN=1" in cc[0], f"{src} PIN enabled")
+              check("ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED" in src.read_text(), "mapped and pinned flags")
+          transport = [item["command"] for item in commands if "CMakeFiles/kv_transport.dir/" in item["command"]]
+          check(transport and all("-DUCM_ASU_ENABLE_FAKE_PROVIDER=1" in c for c in transport), "FAKE transport")
+          check(not any(re.search(r"UCM_ASU_ENABLE_(?!FAKE)\w+_PROVIDER", c) for c in transport), "no extra provider")
+
+          # Re-identify only package metadata. Never patch sources, recompile KV Client or replace ELFs.
+          (raw,) = Path("/tmp/raw").glob("*.whl")
+          (ucm_version,) = re.findall(r"^UCM_VERSION=(\S+)$", Path("version.ini").read_text(), re.M)
+          old = "uc_manager-" + ucm_version
+          new = spec["distribution"].replace("-", "_") + "-" + spec["version"]
+          abi = "-cp312-cp312-linux_aarch64.whl"
+          check(raw.name == old + abi, f"source wheel {raw.name}")
+          dest = Path("/out", new + abi)
+          expected = {}
+          with WheelFile(str(raw)) as source, WheelFile(str(dest), "w") as output:
+              for member in source.infolist():
+                  path = member.filename
+                  if member.is_dir() or path == old + ".dist-info/RECORD":
+                      continue
+                  if (not path or path.startswith("/") or "\\" in path or ".." in path.split("/")
+                          or str(PurePosixPath(path)) != path or path.endswith((".a", ".o", ".p12", ".key"))
+                          or "libhccp_kv_over_roce" in path or "libumc." in path):
+                      raise SystemExit("Forbidden wheel entry: " + path)
+                  content = source.read(member)
+                  if path.startswith((old + ".dist-info/", old + ".data/")):
+                      path = new + path[len(old):]
+                  if path == new + ".dist-info/METADATA":
+                      head, sep, body = content.partition(b"\n\n")
+                      check(bool(sep), "METADATA header")
+                      for key, value in (("Name", spec["distribution"]), ("Version", spec["version"])):
+                          head, count = re.subn(rb"^" + key.encode() + rb": [^\n]*$",
+                                                f"{key}: {value}".encode(), head, flags=re.M)
+                          check(count == 1, f"unique {key}")
+                      content = head + sep + body
+                  if path in expected:
+                      raise SystemExit("Duplicate wheel entry: " + path)
+                  if content.startswith(b"\x7fELF") or path.endswith(".so"):
+                      elf = ELFFile(io.BytesIO(content))
+                      check(elf["e_machine"] == "EM_AARCH64" and elf.elfclass == 64
+                            and elf["e_type"] == "ET_DYN", path + " ARM64 ELF")
+                      tags = list(elf.get_section_by_name(".dynamic").iter_tags())
+                      needed = [t.needed for t in tags if t.entry.d_tag == "DT_NEEDED"]
+                      rpaths = [getattr(t, "runpath", getattr(t, "rpath", "")) for t in tags
+                                if t.entry.d_tag in ("DT_RPATH", "DT_RUNPATH")]
+                      print("NEEDED", needed, "RPATH", rpaths)
+                      if any("/" in n or "hccp_kv_over_roce" in n or n.startswith("libumc.") for n in needed):
+                          raise SystemExit("Disallowed dependency: " + path)
+                      if PurePosixPath(path).name in libs:
+                          check(all(d == "$ORIGIN" or d.startswith("$ORIGIN/") for p in rpaths
+                                    for d in p.split(":")), "relative ASU library search path")
+                      if path.endswith("/libkv_transport.so") or path.startswith("ucm/shared/trans/ucmtrans."):
+                          symbols = {s.name for s in elf.get_section_by_name(".dynsym").iter_symbols()}
+                          for symbol in ("aclrtHostRegisterV2", "aclrtHostGetDevicePointer", "aclrtHostUnregister"):
+                              check(symbol in symbols, f"{path} uses {symbol}")
+                  expected[path] = sha(content)
+                  entry = copy.copy(member)
+                  entry.filename = path
+                  output.writestr(entry, content)
+
+          with WheelFile(str(dest)) as result:
+              check(set(result.namelist()) == set(expected) | {new + ".dist-info/RECORD"}, "wheel members")
+              check(any(k.startswith("ucm/shared/trans/ucmtrans.") and k.endswith(".so") for k in expected),
+                    "UCM transfer extension")
+              check(all(sha(result.read(k)) == v for k, v in expected.items()), "payload hashes and RECORD")
+              for lib in libs:
+                  check([p for p in expected if PurePosixPath(p).name == lib] == ["ucm/store/asu/" + lib],
+                        "single copy of " + lib)
+          spec.update(ucm_version=ucm_version, filename=dest.name, sha256=sha(dest.read_bytes()))
+          dest.with_name("wheel-result.json").write_text(json.dumps(spec, indent=2) + "\n")
+          dest.with_name("SHA256SUMS").write_text(spec["sha256"] + "  " + dest.name + "\n")
+          WHEEL
+          python3.12 -m auditwheel show /out/*.whl 2>&1 | tee /audit/auditwheel.txt
+          BUILD
+      - name: Install the final Wheel and load the five libraries in a fresh ARM64 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i --platform linux/arm64 --entrypoint /bin/bash \
+            --mount "type=bind,src=$PWD/out,dst=/out,readonly" \
+            -e SPEC "$CANN_IMAGE" -s <<'VERIFY' | tee audit/install.log
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          unset PYTHONPATH LD_PRELOAD
+          python3.12 -I -m venv /tmp/check
+          py=/tmp/check/bin/python
+          "$py" -I -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: /out/*.whl
+          "$py" -I -m pip check
+          "$py" -I - <<'PY'
+          import csv, ctypes, hashlib, importlib.metadata as metadata, json, os, platform
+          import subprocess, sys, zipfile
+          from base64 import urlsafe_b64encode
+          from pathlib import Path
+
+          def check(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+
+          check(platform.machine() == "aarch64" and sys.version_info[:2] == (3, 12), "Unexpected runtime")
+          spec = json.loads(os.environ["SPEC"])
+          actual = json.loads(Path("/out/wheel-result.json").read_text())
+          check(all(actual.get(k) == v for k, v in spec.items()), "Manifest identity changed")
+          dist = metadata.distribution(spec["distribution"])
+          check(dist.metadata["Name"] == spec["distribution"] and dist.version == spec["version"], "Bad METADATA")
+          (wheel,) = Path("/out").glob("*.whl")
+          with zipfile.ZipFile(wheel) as z:
+              (record,) = [f for f in z.namelist() if f.endswith(".dist-info/RECORD")]
+              rows = list(csv.reader(z.read(record).decode().splitlines()))
+              check(len(rows) == len(set(z.namelist())) == len(z.namelist()) and
+                    {r[0] for r in rows} == set(z.namelist()), "RECORD membership mismatch")
+              for path, digest, size in rows:
+                  if path == record:
+                      check(not digest and not size, "RECORD self-entry")
+                      continue
+                  b = z.read(path)
+                  h = urlsafe_b64encode(hashlib.sha256(b).digest()).rstrip(b"=").decode()
+                  check(digest == "sha256=" + h and str(len(b)) == size, "Bad RECORD: " + path)
+                  if path.endswith(".so"):
+                      check(dist.locate_file(path).read_bytes() == b, "Installed ELF differs: " + path)
+
+          import ucm
+          # Same prerequisite as UCM's pipeline connector. No external store or NPU required.
+          from ucm.shared.metrics import ucmmetrics
+          package = Path(ucm.__file__).resolve().parent
+          check(package == dist.locate_file("ucm").resolve() and package.is_relative_to(sys.prefix),
+                "ucm was not loaded from this venv")
+          metrics = package / "shared/metrics/libmetrics.so"
+          store = package / "store/asu"
+          names = ("libasustore.so", "libkv_client.so", "libkv_transport.so",
+                   "libkv_metrics.so", "libkv_metrics_ucm_adapter.so")
+          handles = []
+          for name in names:
+              lib = store / name
+              deps = subprocess.check_output(["ldd", str(lib)], env=dict(os.environ, LD_PRELOAD=str(metrics)),
+                                             text=True, stderr=subprocess.STDOUT)
+              print(name, deps)
+              check("not found" not in deps and "/stub/" not in deps, "Unresolved or stub dependency")
+              handles.append(ctypes.CDLL(str(lib), mode=os.RTLD_NOW | os.RTLD_LOCAL))
+          mapped = {Path(line.split()[-1]).resolve() for line in Path("/proc/self/maps").read_text().splitlines()
+                    if "/" in line}
+          for lib in [metrics, *(store / n for n in names)]:
+              check({p for p in mapped if p.name == lib.name} == {lib.resolve()}, "Wrong mapping: " + lib.name)
+              print("LOADED", lib)
+          print("INSTALL_OK", dist.metadata["Name"], dist.version, package)
+          PY
+          VERIFY
+      - name: Seal exactly three deliverables
+        id: seal
+        shell: python3 -I {0}
+        run: |
+          import hashlib, json, os, re
+          from pathlib import Path
+          out = Path("out")
+          manifest = out / "wheel-result.json"
+          spec = json.loads(os.environ["SPEC"])
+          wheel = out / ("uc_manager_kvclient_fake-" + spec["version"] + "-cp312-cp312-linux_aarch64.whl")
+          sums = out / "SHA256SUMS"
+          if set(out.iterdir()) != {wheel, sums, manifest} or any(p.is_symlink() for p in out.iterdir()):
+              raise SystemExit("Unexpected output files")
+          row = json.loads(manifest.read_bytes())
+          ucm, = re.findall(r"^UCM_VERSION=(\S+)$", Path("sdk/version.ini").read_text(), re.M)
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          if row != dict(spec, ucm_version=ucm, filename=wheel.name, sha256=digest):
+              raise SystemExit("Wheel manifest mismatch")
+          if sums.read_bytes() != f"{digest}  {wheel.name}\n".encode():
+              raise SystemExit("Unexpected checksum file")
+          print(manifest.read_text())
+          h = hashlib.sha256(manifest.read_bytes()).hexdigest()
+          print("MANIFEST_SHA256", h)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out_file:
+              print("manifest=" + h, file=out_file)
+      - name: Check untrusted build outputs before retaining diagnostics
+        id: evidence
+        if: always()
+        shell: python3 -I {0}
+        run: |
+          import stat
+          from pathlib import Path
+          for p in Path("audit").glob("*"):
+              if not stat.S_ISREG(p.lstat().st_mode) or p.stat().st_nlink != 1:
+                  raise SystemExit("Not a regular evidence file")
+      - name: Retain build evidence separately from product assets
+        if: always() && steps.evidence.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evidence-${{ needs.plan.outputs.name }}-try-${{ github.run_attempt }}
+          path: |
+            audit/build.log
+            audit/CMakeCache.txt
+            audit/compile_commands.json
+            audit/install_manifest_ucm.txt
+            audit/auditwheel.txt
+            audit/install.log
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Save verified Wheel, manifest and SHA256SUMS
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ needs.plan.outputs.name }}-try-${{ github.run_attempt }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+
+  gate:
+    name: KV Client ARM64 package check
+    if: always() && github.event_name == 'pull_request'
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Require a successful plan and all selected checks
+        env:
+          PLAN: ${{ needs.plan.result }}
+          SELECTED: ${{ needs.plan.outputs.build }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          test "$PLAN" = success
+          case "$SELECTED/$BUILD" in
+            true/success|false/skipped) echo "$SELECTED/$BUILD" ;;
+            *) exit 1 ;;
+          esac
+
+  # Only the protected default branch can opt in. Rerun just a failed publish job
+  # to resume its draft with the original artifact. Never overwrite an asset or tag.
+  publish:
+    if: >-
+      github.repository == 'xiaotangyuan528/unified-cache-management' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && inputs.target == 'nightly')) &&
+      vars.KVCLIENT_NIGHTLY_PUBLISH == 'true' && needs.build.result == 'success'
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Verify artifact provenance, stage the draft and publish only complete prereleases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPEC: ${{ needs.plan.outputs.spec }}
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          MANIFEST: ${{ needs.build.outputs.manifest }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        shell: python3 -I {0}
+        run: |
+          import hashlib, io, json, os, re, subprocess, urllib.parse, zipfile
+
+          env = os.environ
+          spec = json.loads(env["SPEC"])
+          repo = env["GITHUB_REPOSITORY"]
+          root = "repos/" + repo
+          aid = int(env["ARTIFACT"])
+          sha = env["WORKFLOW_SHA"]
+          run = int(env["GITHUB_RUN_ID"])
+
+          def require(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+
+          def digest(blob):
+              return hashlib.sha256(blob).hexdigest()
+
+          def api(path, method="GET", payload=None, *, pages=False, raw=False):
+              args = ["gh", "api", "-X", method, path]
+              if pages:
+                  args += ["--paginate", "--slurp"]
+              if payload is not None:
+                  binary = isinstance(payload, bytes)
+                  args += ["--input", "-", "-H", "Content-Type: " + (
+                      "application/octet-stream" if binary else "application/json")]
+                  if not binary:
+                      payload = json.dumps(payload).encode()
+              body = subprocess.check_output(args, input=payload)
+              if raw:
+                  return body
+              value = json.loads(body)
+              return [row for page in value for row in page] if pages else value
+
+          day, n = spec["business_date"], spec["sequence"]
+          require(spec["build_type"] == "nightly" and re.fullmatch(r"\d{8}", day) and 1 <= n <= 999,
+                  "Nightly only")
+          tag = f"kvclient-nightly/develop-{day}" + (f"-{n}" if n > 1 else "")
+          version = f"{env['KVCLIENT_BASE_VERSION']}.dev{day}{n:03d}+develop"
+          require(spec["tag"] == tag and spec["version"] == version and spec["run_id"] == run and
+                  spec["source_repository"] == "ModelEngine-Group/unified-cache-management" and
+                  spec["source_branch"] == "develop" and spec["workflow_repository"] == repo and
+                  spec["workflow_sha"] == sha == env["GITHUB_SHA"], "Untrusted release identity")
+          artifact = f"{root}/actions/artifacts/{aid}"
+          info = api(artifact)
+          require(info["workflow_run"]["id"] == run and info["workflow_run"]["head_sha"] == sha and
+                  not info["expired"], "Wrong or expired artifact")
+          archive = api(artifact + "/zip", raw=True)
+          require(digest(archive) == env["DIGEST"].removeprefix("sha256:"), "Artifact digest mismatch")
+          wheel = f"uc_manager_kvclient_fake-{version}-cp312-cp312-linux_aarch64.whl"
+          names = [wheel, "wheel-result.json", "SHA256SUMS"]
+          with zipfile.ZipFile(io.BytesIO(archive)) as z:
+              require(sorted(z.namelist()) == sorted(names), "Expected exactly three assets")
+              blobs = {name: z.read(name) for name in names}
+          row = json.loads(blobs["wheel-result.json"])
+          h = digest(blobs[wheel])
+          require(digest(blobs["wheel-result.json"]) == env["MANIFEST"] and
+                  row == dict(spec, filename=wheel, sha256=h, ucm_version=row["ucm_version"]) and
+                  blobs["SHA256SUMS"] == f"{h}  {wheel}\n".encode(), "Manifest or checksum mismatch")
+          title = f"KV Client FAKE · A2 arm64 cp312 · {version}"
+          marker = (f"Source: https://github.com/{spec['source_repository']}/commit/{spec['source_sha']}\n"
+                    f"Workflow: {sha}\nRun: https://github.com/{repo}/actions/runs/{run}\n"
+                    "ARM64 installation & loading passed. Device validation not performed.\n"
+                    f"Artifact: {aid}\nManifest SHA256: {env['MANIFEST']}\nWheel SHA256: {h}")
+
+          def tag_exists():
+              refs = api(root + "/git/matching-refs/tags/" + tag)
+              return any(r["ref"] == "refs/tags/" + tag for r in refs)
+
+          releases = [r for r in api(root + "/releases?per_page=100", pages=True) if r["tag_name"] == tag]
+          if releases:
+              release, = releases
+              require(release["prerelease"] and release["body"].replace("\r\n", "\n") == marker and
+                      release["target_commitish"] == sha, "Release identity conflict")
+          else:
+              require(not tag_exists(), "Unowned tag")
+              release = api(root + "/releases", "POST", dict(tag_name=tag, name=title, body=marker,
+                            draft=True, prerelease=True, target_commitish=sha, make_latest="false"))
+          path = f"{root}/releases/{int(release['id'])}"
+
+          def inspect():
+              current = api(path)
+              require(current["tag_name"] == tag and current["target_commitish"] == sha and
+                      current["body"].replace("\r\n", "\n") == marker and current["prerelease"],
+                      "Release changed")
+              assets = api(path + "/assets?per_page=100", pages=True)
+              seen = set()
+              for item in assets:
+                  name = item["name"]
+                  require(name in blobs and name not in seen and item["state"] == "uploaded" and
+                          item["size"] == len(blobs[name]) and item["digest"] == "sha256:" + digest(blobs[name]),
+                          "Unexpected, incomplete or conflicting asset")
+                  seen.add(name)
+              return current, set(names) - seen
+
+          current, missing = inspect()
+          if current["draft"]:
+              for name in names:
+                  if name in missing:
+                      endpoint = "https://uploads.github.com/" + path + "/assets?name=" + urllib.parse.quote(name)
+                      api(endpoint, "POST", blobs[name])
+              current, missing = inspect()
+              require(current["draft"] and not missing and not tag_exists(), "Incomplete draft or tag conflict")
+              api(path, "PATCH", dict(draft=False, prerelease=True, make_latest="false"))
+          current, missing = inspect()
+          require(not missing and not current["draft"] and api(root + "/git/ref/tags/" + tag)["object"]["sha"] == sha,
+                  "Published state does not match workflow SHA")
+          print(current["html_url"])
