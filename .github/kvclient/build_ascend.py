@@ -39,14 +39,16 @@ def baseline(tmp):
 
 
 def standalone(tmp):
-    # Mirror kv_semantics/kv_test/build.sh. Never set this option on the root build.
+    # Use the clean standalone CMake defaults from kv_semantics/kv_test/build.sh.
+    # Check the resulting library in check_abi instead of changing UCM or the SDK.
     build = tmp / "kv-build"
     stage = tmp / "kv-stage"
+    require(not build.exists(), "Standalone KV Client requires a fresh CMake build directory")
     subprocess.run([
         "cmake", "-S", "kv_semantics", "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
         "-DRUNTIME_ENVIRONMENT=ascend", "-DBUILD_UNIT_TESTS=OFF", "-DDOWNLOAD_DEPENDENCE=ON",
         "-DBUILD_KV_CLIENT_PROVIDER_FAKE=ON", "-DBUILD_KV_CLIENT_PROVIDER_AICPU=OFF",
-        "-DBUILD_KV_CLIENT_PROVIDER_AIV=OFF", "-DASCEND_SUPPORTS_REGISTER_PIN:BOOL=OFF",
+        "-DBUILD_KV_CLIENT_PROVIDER_AIV=OFF",
         "-DCMAKE_INSTALL_LIBDIR=lib",
     ], check=True)
     subprocess.run(["cmake", "--build", str(build), "--parallel", "8", "--target",
@@ -85,7 +87,7 @@ def check_abi(src, libs):
     require(required and not missing, f"Check UCM consumer ABI, missing symbols: {sorted(missing)}")
     imports = actual["libkv_transport.so"][1]
     require("aclrtHostRegister" in imports and "aclrtHostRegisterV2" not in imports,
-            "KV transport must use standalone host registration")
+            "Unexpected KV Client host registration ABI. Check standalone CMake defaults and A5 compatibility")
     print("KV_CLIENT_ABI", len(required), "imports checked, aclrtHostRegister", flush=True)
 
 
