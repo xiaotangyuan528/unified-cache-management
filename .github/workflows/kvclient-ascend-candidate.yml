@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 env:
-  SDK_SHA: 'd157c5d69c4cba95bdff561d53615cc3b2e6a6b5'
+  SDK_SHA: 'cb1c7902fc680316fa82af0f127fff737dca23cb'
 jobs:
   build:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'kvclient-ascend-')
