@@ -40,8 +40,46 @@ env:
   CANN_IMAGE: quay.io/ascend/manylinux@sha256:7f4a0c0454393a99b696b7b941ae855a97928a470a659b4c0159c25bc54aa00f
 
 jobs:
-  plan:
+  # GitHub hides drafts from readers. Only the trusted default-branch nightly
+  # gets this isolated GET-only inventory. No checkout and no artifact input.
+  inventory:
     if: >-
+      github.repository == 'xiaotangyuan528/unified-cache-management' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && inputs.target == 'nightly'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      slots: ${{ steps.list.outputs.slots }}
+    steps:
+      - id: list
+        name: Read occupied nightly tags including private drafts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python3 -I {0}
+        run: |
+          import json, os, re, subprocess
+          root = "repos/" + os.environ["GITHUB_REPOSITORY"]
+          slots = {}
+          for collection, key in (("releases", "tag_name"), ("tags", "name")):
+              pages = json.loads(subprocess.check_output([
+                  "gh", "api", "--method", "GET", "--paginate", "--slurp",
+                  f"{root}/{collection}?per_page=100"]))
+              for page in pages:
+                  for entry in page:
+                      m = re.fullmatch(r"kvclient-nightly/develop-(\d{8})(?:-(\d+))?", entry.get(key) or "")
+                      if m:
+                          slots[m[1]] = max(slots.get(m[1], 0), int(m[2] or 1))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("slots=" + json.dumps(slots, separators=(",", ":")), file=output)
+
+  plan:
+    needs: inventory
+    if: >-
+      !cancelled() && (needs.inventory.result == 'success' || needs.inventory.result == 'skipped') &&
       (github.event_name != 'push' || github.repository == 'xiaotangyuan528/unified-cache-management') &&
       (github.event_name != 'issue_comment' ||
        (github.event.issue.pull_request && startsWith(github.event.comment.body, '/kvclient-build')))
@@ -55,12 +93,14 @@ jobs:
       build: ${{ steps.resolve.outputs.build }}
       spec: ${{ steps.resolve.outputs.spec }}
       name: ${{ steps.resolve.outputs.name }}
+      occupied: ${{ steps.resolve.outputs.occupied }}
     steps:
       - name: Resolve trusted source, version and event boundaries
         id: resolve
         shell: python3 -I {0}
         env:
           GH_TOKEN: ${{ github.token }}
+          SLOTS: ${{ needs.inventory.outputs.slots }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
@@ -181,15 +221,11 @@ jobs:
                   created = api(f"{root}/actions/runs/{run}")["created_at"]
                   date = dt.datetime.fromisoformat(created.replace("Z", "+00:00")).astimezone(
                       ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
-                  prefix = "kvclient-nightly/develop-" + date
-                  tags = {t["name"] for t in api(root + "/tags?per_page=100", True)}
-                  tags.update(r["tag_name"] for r in api(root + "/releases?per_page=100", True))
-                  used = [int(m[1] or 1) for t in tags if (m := re.fullmatch(prefix + r"(?:-(\d+))?", t))]
-                  sequence = max(used, default=0) + 1
-                  require(sequence <= 999, "Daily sequence exhausted")
-                  tag = prefix if sequence == 1 else f"{prefix}-{sequence}"
-                  version = f"{base}.dev{date}{sequence:03d}+develop"
-                  label = f"nightly-{date}-{sequence}"
+                  require(repo == "xiaotangyuan528/unified-cache-management" and env.get("SLOTS"),
+                          "Missing trusted nightly inventory")
+                  # Do not give a version to the plan. The actual build attempt owns its number.
+                  output("occupied", str(json.loads(env["SLOTS"]).get(date, 0)))
+                  label, version = "nightly", None
               else:
                   label = kind = "preview"
                   version = f"{base}.dev0+preview.g{sha[:12]}.r{run}.a{attempt}"
@@ -212,18 +248,90 @@ jobs:
 
   build:
     needs: plan
-    if: needs.plan.outputs.build == 'true'
+    # inventory is deliberately skipped for every PR, preview and branch smoke test.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read
     outputs:
+      spec: ${{ steps.identity.outputs.spec }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
       digest: ${{ steps.upload.outputs.artifact-digest }}
       manifest: ${{ steps.seal.outputs.manifest }}
     env:
       SPEC: ${{ needs.plan.outputs.spec }}
     steps:
+      - name: Assign actual build attempt and reserve an unused nightly number
+        id: identity
+        shell: python3 -I {0}
+        env:
+          ARTIFACT_NAME: ${{ needs.plan.outputs.name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          OCCUPIED: ${{ needs.plan.outputs.occupied }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          env = os.environ
+          spec = json.loads(env["SPEC"])
+          attempt = int(env["GITHUB_RUN_ATTEMPT"])
+          spec["run_attempt"] = attempt
+          kind = spec["build_type"]
+          name = env["ARTIFACT_NAME"]
+          if kind == "preview":
+              spec["version"] = re.sub(r"\.a\d+$", f".a{attempt}", spec["version"])
+          if kind == "nightly":
+              root = "repos/" + env["GITHUB_REPOSITORY"]
+              day = spec["business_date"]
+              n = int(env["OCCUPIED"]) + 1
+              # Global nightly concurrency serializes allocation through publication.
+              # Count uploaded reservations even if no tag or visible release exists.
+              pages = json.loads(subprocess.check_output([
+                  "gh", "api", "--paginate", "--slurp", root + "/actions/artifacts?per_page=100"]))
+              trusted = {}
+              for page in pages:
+                  for a in page["artifacts"]:
+                      m = re.fullmatch(r"(?:evidence-|reservation-)?kvclient-nightly-" + day +
+                                       r"-(\d+)-([0-9a-f]{12})-a2-arm64-cp312-(\d+)-try-\d+", a["name"])
+                      if not m:
+                          continue
+                      owner = a["workflow_run"]
+                      rid = owner["id"]
+                      if rid != int(m[3]) or owner["head_branch"] != env["DEFAULT_BRANCH"]:
+                          continue
+                      if rid not in trusted:
+                          r = json.loads(subprocess.check_output(["gh", "api", f"{root}/actions/runs/{rid}"]))
+                          trusted[rid] = (r["event"] in ("schedule", "workflow_dispatch")
+                                          and r["path"] == spec["workflow_file"]
+                                          and r["head_branch"] == env["DEFAULT_BRANCH"]
+                                          and r["head_repository"]["full_name"] == env["GITHUB_REPOSITORY"])
+                      if trusted[rid]:
+                          n = max(n, int(m[1]) + 1)
+              if not 1 <= n <= 999:
+                  raise SystemExit("Daily sequence exhausted")
+              spec["sequence"] = n
+              spec["tag"] = f"kvclient-nightly/develop-{day}" + (f"-{n}" if n > 1 else "")
+              spec["version"] = f"{env['KVCLIENT_BASE_VERSION']}.dev{day}{n:03d}+develop"
+              name = name.replace("kvclient-nightly-", f"kvclient-nightly-{day}-{n}-")
+              Path("reservation.json").write_text(json.dumps(spec, indent=2) + "\n")
+          value = json.dumps(spec, separators=(",", ":"))
+          with open(env["GITHUB_ENV"], "a") as target:
+              print("SPEC=" + value, file=target)
+          with open(env["GITHUB_OUTPUT"], "a") as target:
+              print("spec=" + value, file=target)
+              print("name=" + name + f"-try-{attempt}", file=target)
+          print("BUILD_IDENTITY", value)
+      - name: Retain the build reservation even on a subsequent failure
+        if: fromJSON(needs.plan.outputs.spec).build_type == 'nightly'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reservation-${{ steps.identity.outputs.name }}
+          path: reservation.json
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: ${{ fromJSON(needs.plan.outputs.spec).source_repository }}
@@ -263,15 +371,26 @@ jobs:
           export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_BREAK_SYSTEM_PACKAGES=1
           python3.12 -m pip install --no-cache-dir --only-binary=:all: -r requirements-build.txt pyelftools==0.32
           python3.12 .github/release/check-builder-cann.py verify --expected 9.1.0
-          python3.12 -V
-          c++ --version
+          # The pinned image has both GCC 14.2.1 and 11.5.0. GCC 14 fails on
+          # the upstream router.cc under Release -O3 -Werror. Keep all warnings.
+          export CC=/usr/bin/gcc CXX=/usr/bin/g++
+          export PATH="$(python3.12 -c 'import sysconfig; print(sysconfig.get_path("scripts"))'):$PATH"
+          {
+            python3.12 -V
+            cmake --version
+            "$CC" --version
+            "$CXX" --version
+            "$CXX" -dumpmachine
+          } | tee /audit/toolchain.txt
+          test "$("$CXX" -dumpfullversion -dumpversion)" = 11.5.0
+          test "$("$CXX" -dumpmachine | cut -d- -f1)" = aarch64
           if ! python3.12 -m build --no-isolation --wheel --outdir /tmp/raw > /audit/build.log 2>&1; then
             grep -m 4 -E 'error:|CMake Error|fatal:|^ERROR' /audit/build.log || true
             tail -n 50 /audit/build.log
             exit 1
           fi
           python3.12 -I - <<'WHEEL'
-          import copy, hashlib, io, json, os, re, shutil
+          import copy, hashlib, io, json, os, re, shutil, stat
           from pathlib import Path, PurePosixPath
           from elftools.elf.elffile import ELFFile
           from wheel.wheelfile import WheelFile
@@ -308,6 +427,16 @@ jobs:
               check(sum(p.endswith("/ucm/store/asu/" + lib) for p in install) == 1, f"{lib} installed once")
               check("libumc.a" not in matches[0] and "libhccp_kv_over_roce" not in matches[0], f"{lib} public inputs")
           commands = json.loads((tree / "compile_commands.json").read_text())
+          kv_sources = [Path(c["file"]).resolve() for c in commands
+                        if "CMakeFiles/kv_client.dir/" in c["command"]]
+          check(kv_sources and len(kv_sources) == len(set(kv_sources)), "unique KV Client compilation units")
+          router = Path("kv_semantics/src/client/router/router.cc").resolve()
+          router_cmds = [c["command"] for c in commands if Path(c["file"]).resolve() == router]
+          check(len(router_cmds) == 1, "router.cc compiled once")
+          argv = router_cmds[0].split()
+          check(argv[0] == "/usr/bin/g++" and "-Werror" in argv and "-Wall" in argv
+                and [a for a in argv if re.fullmatch(r"-O[0-3sg]", a)][-1:] == ["-O3"],
+                "router.cc uses the pinned system GCC with upstream Release warnings and optimization")
           for directory in ("kv_semantics/src/common/runtime/ascend", "ucm/shared/trans/ascend"):
               src = Path(directory, "ascend_buffer.cc").resolve()
               cc = [c["command"] for c in commands if Path(c["file"]).resolve() == src]
@@ -331,7 +460,7 @@ jobs:
                   path = member.filename
                   if member.is_dir() or path == old + ".dist-info/RECORD":
                       continue
-                  if (not path or path.startswith("/") or "\\" in path or ".." in path.split("/")
+                  if (stat.S_ISLNK(member.external_attr >> 16) or not path or path.startswith("/") or "\\" in path or ".." in path.split("/")
                           or str(PurePosixPath(path)) != path or path.endswith((".a", ".o", ".p12", ".key"))
                           or "libhccp_kv_over_roce" in path or "libumc." in path):
                       raise SystemExit("Forbidden wheel entry: " + path)
@@ -340,7 +469,8 @@ jobs:
                       path = new + path[len(old):]
                   if path == new + ".dist-info/METADATA":
                       head, sep, body = content.partition(b"\n\n")
-                      check(bool(sep), "METADATA header")
+                      check(bool(sep) and b"Name: uc-manager" in head.splitlines()
+                            and f"Version: {ucm_version}".encode() in head.splitlines(), "upstream METADATA")
                       for key, value in (("Name", spec["distribution"]), ("Version", spec["version"])):
                           head, count = re.subn(rb"^" + key.encode() + rb": [^\n]*$",
                                                 f"{key}: {value}".encode(), head, flags=re.M)
@@ -363,7 +493,8 @@ jobs:
                           check(all(d == "$ORIGIN" or d.startswith("$ORIGIN/") for p in rpaths
                                     for d in p.split(":")), "relative ASU library search path")
                       if path.endswith("/libkv_transport.so") or path.startswith("ucm/shared/trans/ucmtrans."):
-                          symbols = {s.name for s in elf.get_section_by_name(".dynsym").iter_symbols()}
+                          symbols = {s.name for s in elf.get_section_by_name(".dynsym").iter_symbols()
+                                     if s["st_shndx"] == "SHN_UNDEF"}
                           for symbol in ("aclrtHostRegisterV2", "aclrtHostGetDevicePointer", "aclrtHostUnregister"):
                               check(symbol in symbols, f"{path} uses {symbol}")
                   expected[path] = sha(content)
@@ -373,6 +504,12 @@ jobs:
 
           with WheelFile(str(dest)) as result:
               check(set(result.namelist()) == set(expected) | {new + ".dist-info/RECORD"}, "wheel members")
+              info = new + ".dist-info/"
+              check(info + "METADATA" in expected and info + "WHEEL" in expected, "Wheel metadata present")
+              header = result.read(info + "WHEEL").splitlines()
+              check(b"Root-Is-Purelib: false" in header and
+                    [v for v in header if v.startswith(b"Tag:")] == [b"Tag: cp312-cp312-linux_aarch64"],
+                    "Wheel metadata matches the requested ABI and platform")
               check(any(k.startswith("ucm/shared/trans/ucmtrans.") and k.endswith(".so") for k in expected),
                     "UCM transfer extension")
               check(all(sha(result.read(k)) == v for k, v in expected.items()), "payload hashes and RECORD")
@@ -381,7 +518,7 @@ jobs:
                         "single copy of " + lib)
           spec.update(ucm_version=ucm_version, filename=dest.name, sha256=sha(dest.read_bytes()))
           dest.with_name("wheel-result.json").write_text(json.dumps(spec, indent=2) + "\n")
-          dest.with_name("SHA256SUMS").write_text(spec["sha256"] + "  " + dest.name + "\n")
+          dest.with_name("SHA256SUMS").write_bytes((spec["sha256"] + "  " + dest.name + "\n").encode())
           WHEEL
           python3.12 -m auditwheel show /out/*.whl 2>&1 | tee /audit/auditwheel.txt
           BUILD
@@ -391,7 +528,7 @@ jobs:
           set -euo pipefail
           docker run --rm -i --platform linux/arm64 --entrypoint /bin/bash \
             --mount "type=bind,src=$PWD/out,dst=/out,readonly" \
-            -e SPEC "$CANN_IMAGE" -s <<'VERIFY' | tee audit/install.log
+            -e SPEC "$CANN_IMAGE" -s <<'VERIFY' | tee install.log
           set -euo pipefail
           cd "$(mktemp -d)"
           unset PYTHONPATH LD_PRELOAD
@@ -493,24 +630,25 @@ jobs:
               if not stat.S_ISREG(p.lstat().st_mode) or p.stat().st_nlink != 1:
                   raise SystemExit("Not a regular evidence file")
       - name: Retain build evidence separately from product assets
-        if: always() && steps.evidence.outcome == 'success'
+        if: always() && steps.identity.outcome == 'success' && steps.evidence.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: evidence-${{ needs.plan.outputs.name }}-try-${{ github.run_attempt }}
+          name: evidence-${{ steps.identity.outputs.name }}
           path: |
             audit/build.log
             audit/CMakeCache.txt
             audit/compile_commands.json
             audit/install_manifest_ucm.txt
             audit/auditwheel.txt
-            audit/install.log
+            audit/toolchain.txt
+            install.log
           retention-days: 7
           if-no-files-found: ignore
       - name: Save verified Wheel, manifest and SHA256SUMS
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ needs.plan.outputs.name }}-try-${{ github.run_attempt }}
+          name: ${{ steps.identity.outputs.name }}
           path: out/
           retention-days: 7
           if-no-files-found: error
@@ -530,6 +668,7 @@ jobs:
           SELECTED: ${{ needs.plan.outputs.build }}
           BUILD: ${{ needs.build.result }}
         run: |
+          set -euo pipefail
           test "$PLAN" = success
           case "$SELECTED/$BUILD" in
             true/success|false/skipped) echo "$SELECTED/$BUILD" ;;
@@ -553,9 +692,10 @@ jobs:
       contents: write
     steps:
       - name: Verify artifact provenance, stage the draft and publish only complete prereleases
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
-          SPEC: ${{ needs.plan.outputs.spec }}
+          SPEC: ${{ needs.build.outputs.spec }}
           ARTIFACT: ${{ needs.build.outputs.artifact }}
           DIGEST: ${{ needs.build.outputs.digest }}
           MANIFEST: ${{ needs.build.outputs.manifest }}
@@ -668,4 +808,37 @@ jobs:
           current, missing = inspect()
           require(not missing and not current["draft"] and api(root + "/git/ref/tags/" + tag)["object"]["sha"] == sha,
                   "Published state does not match workflow SHA")
+          urls = {}
+          for asset in api(path + "/assets?per_page=100", pages=True):
+              key = asset["name"]
+              require(key in blobs and key not in urls, "Unexpected public asset")
+              urls[key] = [asset["browser_download_url"], digest(blobs[key])]
+          require(len(urls) == len(names), "Missing download URLs")
+          with open(env["GITHUB_OUTPUT"], "a") as output:
+              print("urls=" + json.dumps(urls, separators=(",", ":")), file=output)
           print(current["html_url"])
+      - name: Read all three published assets back without credentials
+        shell: python3 -I {0}
+        env:
+          URLS: ${{ steps.publish.outputs.urls }}
+          TAG: ${{ fromJSON(needs.build.outputs.spec).tag }}
+        run: |
+          import hashlib, json, os, subprocess, urllib.parse
+          env = os.environ
+          assets = json.loads(env["URLS"])
+          if len(assets) != 3:
+              raise SystemExit("Missing public assets")
+          for name, (url, expected) in assets.items():
+              parts = urllib.parse.urlsplit(url)
+              path = f"/{env['GITHUB_REPOSITORY']}/releases/download/{env['TAG']}/{name}"
+              if (parts.scheme != "https" or parts.netloc != "github.com" or parts.query or parts.fragment
+                      or urllib.parse.unquote(parts.path) != path):
+                  raise SystemExit("Unexpected GitHub asset URL")
+              # Use the API-provided URL as-is. Slash and plus are part of the identity.
+              data = subprocess.check_output([
+                  "curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                  "--max-time", "90", "--retry", "3", "--retry-all-errors", "--retry-max-time", "120",
+                  url], env={"PATH": env["PATH"]})
+              if hashlib.sha256(data).hexdigest() != expected:
+                  raise SystemExit("Anonymous download differs: " + name)
+              print("PUBLIC_READBACK_OK", name, expected)
