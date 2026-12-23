@@ -1,5 +1,6 @@
 # One v1 build per target. This workflow does not call UCM's release workflows.
 name: KV Client Wheel
+run-name: KV Client A2 FAKE / ${{ inputs.target || github.event_name }} / ${{ github.ref_name }}
 on:
   pull_request:
     branches: [develop]
