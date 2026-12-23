@@ -154,7 +154,7 @@ def validate_external_library_closure(
         )
 
     roots = sorted(soname for soname in boundary_external if matches_boundary(soname))
-    if patterns and not roots:
+    if not roots:
         raise ValueError(
             "auditwheel exclude patterns matched no direct external libraries"
         )
