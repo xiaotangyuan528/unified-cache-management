@@ -1,6 +1,9 @@
 # One v1 build per target. This workflow does not call UCM's release workflows.
 name: KV Client Wheel
-run-name: KV Client ${{ inputs.chip || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'A5 preview:') && 'A5') || 'A2' }} FAKE / ${{ inputs.target || github.event_name }} / ${{ github.ref_name }}
+run-name: >-
+  KV Client ${{ (github.event_name == 'schedule' && vars.KVCLIENT_NIGHTLY_CHIP) || inputs.chip ||
+  (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'A5 preview:') && 'A5') || 'A2' }}
+  FAKE / ${{ inputs.target || github.event_name }} / ${{ github.ref_name }}
 on:
   pull_request:
     branches: [develop]
@@ -99,6 +102,7 @@ jobs:
     outputs:
       build: ${{ steps.resolve.outputs.build }}
       spec: ${{ steps.resolve.outputs.spec }}
+      chip: ${{ steps.resolve.outputs.chip }}
       name: ${{ steps.resolve.outputs.name }}
       occupied: ${{ steps.resolve.outputs.occupied }}
     steps:
@@ -108,6 +112,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SLOTS: ${{ needs.inventory.outputs.slots }}
+          SCHEDULE_CHIP: ${{ github.event_name == 'schedule' && vars.KVCLIENT_NIGHTLY_CHIP || 'A2' }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
@@ -166,8 +171,13 @@ jobs:
           require(re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", base), "Bad base version")
           pr_data = {}
           tag = date = sequence = None
-          chip = dispatch.get("chip", "A2") if event == "workflow_dispatch" else "A2"
-          require(chip in ("A2", "A5") and (chip == "A2" or target in ("preview", "nightly")),
+          chip = "A2"
+          if event == "schedule":
+              chip = env.get("SCHEDULE_CHIP") or "A2"
+          elif event == "workflow_dispatch":
+              chip = dispatch.get("chip") or "A2"
+          require(chip in ("A2", "A5"), "Select A2 or A5 via KVCLIENT_NIGHTLY_CHIP (schedule) or chip (manual)")
+          require(chip == "A2" or event == "schedule" or target in ("preview", "nightly"),
                   "A5 only supports preview and nightly. PR checks use A2.")
           if event == "pull_request" or event == "issue_comment" or target == "pr-head":
               kind = "pr"
@@ -259,6 +269,7 @@ jobs:
                       providers={"compiled": ["FAKE"], "validated": []}, **pr_data)
           if chip == "A5":
               spec.update(kv_client_register_pin=False, ucm_register_pin=True)
+          output("chip", chip)
           output("spec", json.dumps(spec, separators=(",", ":")))
           output("name", f"kvclient-{label}-{sha[:12]}-{chip.lower()}-arm64-cp312-{run}")
           output("build", "true")
@@ -810,7 +821,8 @@ jobs:
           SPEC: ${{ needs.build.outputs.spec }}
           ARTIFACT: ${{ needs.build.outputs.artifact }}
           DIGEST: ${{ needs.build.outputs.digest }}
-          REQUESTED_CHIP: ${{ inputs.chip || 'A2' }}
+          # Keep the original plan's target on publish-only retries.
+          REQUESTED_CHIP: ${{ needs.plan.outputs.chip }}
           MANIFEST: ${{ needs.build.outputs.manifest }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         shell: python3 -I {0}
