@@ -755,7 +755,7 @@ jobs:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         shell: python3 -I {0}
         run: |
-          import hashlib, io, json, os, re, subprocess, urllib.parse, zipfile
+          import hashlib, http.client, io, json, os, re, subprocess, urllib.parse, zipfile
 
           env = os.environ
           spec = json.loads(env["SPEC"])
@@ -777,11 +777,8 @@ jobs:
               if pages:
                   args += ["--paginate", "--slurp"]
               if payload is not None:
-                  binary = isinstance(payload, bytes)
-                  args += ["--input", "-", "-H", "Content-Type: " + (
-                      "application/octet-stream" if binary else "application/json")]
-                  if not binary:
-                      payload = json.dumps(payload).encode()
+                  args += ["--input", "-", "-H", "Content-Type: application/json"]
+                  payload = json.dumps(payload).encode()
               body = subprocess.check_output(args, input=payload)
               if raw:
                   return body
@@ -834,6 +831,29 @@ jobs:
                             draft=True, prerelease=True, target_commitish=sha, make_latest="false"))
           path = f"{root}/releases/{int(release['id'])}"
 
+          def upload(name):
+              # The asset endpoint requires a fixed byte length. Never follow a redirect with GH_TOKEN.
+              data = blobs[name]
+              endpoint = f"/{path}/assets?name=" + urllib.parse.quote(name, safe="")
+              headers = {
+                  "Authorization": "Bearer " + env["GH_TOKEN"],
+                  "User-Agent": "kvclient-wheel",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/octet-stream",
+                  "Content-Length": str(len(data)),
+              }
+              conn = http.client.HTTPSConnection("uploads.github.com", timeout=120)
+              try:
+                  conn.request("POST", endpoint, body=data, headers=headers)
+                  response = conn.getresponse()
+                  require(response.status == 201, f"Upload failed for {name}: HTTP {response.status}")
+                  item = json.load(response)
+              finally:
+                  conn.close()
+              require(item["name"] == name and item["state"] == "uploaded" and
+                      item["size"] == len(data) and item["digest"] == "sha256:" + digest(data),
+                      f"Upload verification failed for {name}")
+
           def inspect():
               current = api(path)
               require(current["tag_name"] == tag and current["target_commitish"] == sha and
@@ -853,8 +873,7 @@ jobs:
           if current["draft"]:
               for name in names:
                   if name in missing:
-                      endpoint = "https://uploads.github.com/" + path + "/assets?name=" + urllib.parse.quote(name)
-                      api(endpoint, "POST", blobs[name])
+                      upload(name)
               current, missing = inspect()
               require(current["draft"] and not missing and not tag_exists(), "Incomplete draft or tag conflict")
               api(path, "PATCH", dict(draft=False, prerelease=True, make_latest="false"))
