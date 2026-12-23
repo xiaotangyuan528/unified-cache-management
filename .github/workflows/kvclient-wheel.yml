@@ -348,6 +348,30 @@ jobs:
           test "$(git -C sdk rev-parse HEAD)" = "$(jq -r .source_sha <<<"$SPEC")"
           test -z "$(git -C sdk status --porcelain)"
           mkdir -p out audit
+          # Public 910B host userspace only. Never link against a simulator or toolchain stub.
+          curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 \
+            --max-filesize 121000000 -o hdk.run \
+            'https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/Ascend%20HDK/Ascend%20HDK%2025.5.1/Ascend-hdk-910b-npu-driver_25.5.1_linux-aarch64.run'
+          python3 -I - <<'HDK' | tee audit/host-hal.txt
+          import hashlib, io, tarfile
+          from pathlib import Path
+
+          data = Path("hdk.run").read_bytes()
+          if hashlib.sha256(data).hexdigest() != "1573563e63cb893cf3049ae31259eb8d6c31ec859be82c3c4a9c5846eea372b5":
+              raise SystemExit("Unexpected Ascend 910B ARM64 HDK 25.5.1 digest")
+          # Read one regular file from the pinned gzip payload. Do not run the
+          # installer, install a kernel module or expose the unpacked driver tree.
+          with tarfile.open(fileobj=io.BytesIO(data[data.index(b"\x1f\x8b\x08"):]), mode="r:gz") as hdk:
+              member = hdk.getmember("./driver/lib64/driver/libascend_hal.so")
+              if not member.isfile() or member.size != 1861224:
+                  raise SystemExit("Unexpected host HAL entry")
+              hal = hdk.extractfile(member).read()
+          if hashlib.sha256(hal).hexdigest() != "e84b2bf240bfab3412193bcdf7415b2eb8cf64a2fdca52a2ab0ff7f587a538c9":
+              raise SystemExit("Host HAL digest mismatch")
+          Path("host-hal").mkdir()
+          Path("host-hal/libascend_hal.so").write_bytes(hal)
+          print("A2_HOST_HAL", "HDK 25.5.1", hashlib.sha256(hal).hexdigest())
+          HDK
           df -h .
           docker pull --platform linux/arm64 "$CANN_IMAGE"
           test "$(docker image inspect --format '{{.Architecture}}' "$CANN_IMAGE")" = arm64
@@ -357,12 +381,15 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -i --platform linux/arm64 --entrypoint /bin/bash \
+            --mount "type=bind,src=$PWD/host-hal,dst=/opt/host-hal,readonly" \
             --mount "type=bind,src=$PWD/sdk,dst=/src,readonly" \
             --mount "type=bind,src=$PWD/out,dst=/out" \
             --mount "type=bind,src=$PWD/audit,dst=/audit" \
             -e SOURCE_DATE_EPOCH -e SPEC "$CANN_IMAGE" -s <<'BUILD'
           set -euo pipefail
           umask 022
+          echo 'e84b2bf240bfab3412193bcdf7415b2eb8cf64a2fdca52a2ab0ff7f587a538c9  /opt/host-hal/libascend_hal.so' | sha256sum -c -
+          export LD_LIBRARY_PATH="/opt/host-hal${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cd "$(mktemp -d)"
           cp -a --no-preserve=ownership /src/. .
           export PLATFORM=ascend UCM_BUILD_CPU_ARCH=arm64 UCM_MAJOR_VERSION=1 BUILD_UCM_ASU=1
@@ -385,27 +412,6 @@ jobs:
           } | tee /audit/toolchain.txt
           test "$("$CXX" -dumpfullversion -dumpversion)" = 11.5.0
           test "$("$CXX" -dumpmachine | cut -d- -f1)" = aarch64
-          export CMAKE_TOOLCHAIN_FILE=/tmp/wheel-targets.cmake
-          cat >"$CMAKE_TOOLCHAIN_FILE" <<'CMAKE'
-          # Wheel builds have no hardware driver. The standalone device-test executable
-          # has no install rule for this product and pulls in the host HAL at link time.
-          # Leave every library and its original compile/link flags untouched.
-          if(EXISTS "${CMAKE_SOURCE_DIR}/kv_semantics/kv_test/CMakeLists.txt")
-            include_guard(GLOBAL)
-            function(kvclient_wheel_targets)
-              if(TARGET kv-test)
-                get_target_property(kind kv-test TYPE)
-                if(NOT kind STREQUAL "EXECUTABLE")
-                  message(FATAL_ERROR "Unexpected kv-test target type")
-                endif()
-                set_property(TARGET kv-test PROPERTY EXCLUDE_FROM_ALL TRUE)
-                message(STATUS "Wheel target selection: excluding standalone kv-test executable")
-              endif()
-            endfunction()
-            cmake_language(DEFER CALL kvclient_wheel_targets)
-          endif()
-          CMAKE
-          find /usr/local/Ascend -name 'libascend_hal.so*' -print | tee /audit/hal-paths.txt
           if ! python3.12 -m build --no-isolation --wheel --outdir /tmp/raw > /audit/build.log 2>&1; then
             grep -m 10 -E 'error:|CMake Error|fatal:|^ERROR|ld: |undefined reference|not found|Error [1-9]' /audit/build.log || true
             for f in CMakeCache.txt compile_commands.json install_manifest_ucm.txt; do
@@ -414,6 +420,12 @@ jobs:
               done
             done
             tail -n 50 /audit/build.log
+            exit 1
+          fi
+          # Check actual resolution separately from the final install in the next container.
+          ldd "$ASCEND_HOME_PATH/lib64/libascendcl.so" | tee /audit/cann-host-ldd.txt
+          grep -F 'libascend_hal.so => /opt/host-hal/libascend_hal.so ' /audit/cann-host-ldd.txt
+          if grep -E 'not found|/(stub|devlib|simulator)/|/lib64/device/' /audit/cann-host-ldd.txt; then
             exit 1
           fi
           python3.12 -I - <<'WHEEL'
@@ -447,7 +459,6 @@ jobs:
               check(cache.get(k) == v, f"{k}={v}, observed {cache.get(k)!r}")
           log = (audit / "build.log").read_text(errors="replace").splitlines()
           install = (tree / "install_manifest_ucm.txt").read_text().splitlines()
-          check(not any("Linking CXX executable kv-test" in line for line in log), "standalone tool excluded")
           check(not any(p.endswith("/kv-test") for p in install), "no CLI in Wheel install")
           links = [line for line in log if " -shared " in line and " -o " in line]
           for lib in libs:
@@ -494,6 +505,8 @@ jobs:
                           or "libhccp_kv_over_roce" in path or "libumc." in path):
                       raise SystemExit("Forbidden wheel entry: " + path)
                   content = source.read(member)
+                  if sha(content) == "e84b2bf240bfab3412193bcdf7415b2eb8cf64a2fdca52a2ab0ff7f587a538c9":
+                      raise SystemExit("Host HAL cannot be distributed inside the Wheel")
                   if path.startswith((old + ".dist-info/", old + ".data/")):
                       path = new + path[len(old):]
                   if path == new + ".dist-info/METADATA":
@@ -505,7 +518,7 @@ jobs:
                                                 f"{key}: {value}".encode(), head, flags=re.M)
                           check(count == 1, f"unique {key}")
                       content = head + sep + body
-                  if PurePosixPath(path).name in ("kv-test", "libascend_hal.so"):
+                  if PurePosixPath(path).name == "kv-test" or PurePosixPath(path).name.startswith("libascend_hal.so"):
                       raise SystemExit("Device CLI or hardware driver in Wheel: " + path)
                   if path in expected:
                       raise SystemExit("Duplicate wheel entry: " + path)
@@ -558,14 +571,14 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -i --platform linux/arm64 --entrypoint /bin/bash \
+            --mount "type=bind,src=$PWD/host-hal,dst=/opt/host-hal,readonly" \
             --mount "type=bind,src=$PWD/out,dst=/out,readonly" \
             -e SPEC "$CANN_IMAGE" -s <<'VERIFY' | tee install.log
           set -euo pipefail
           cd "$(mktemp -d)"
           unset PYTHONPATH LD_PRELOAD
-          echo "Checking the runtime dependencies from the unmodified CANN image"
-          ldd "$ASCEND_HOME_PATH/lib64/libascendcl.so" | grep -E 'not found|libascend_hal|libascend_dump' || true
-          ldd "$ASCEND_HOME_PATH/lib64/libruntime.so" | grep -E 'not found|libascend_hal|libascend_dump' || true
+          export LD_LIBRARY_PATH="/opt/host-hal${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          echo 'e84b2bf240bfab3412193bcdf7415b2eb8cf64a2fdca52a2ab0ff7f587a538c9  /opt/host-hal/libascend_hal.so' | sha256sum -c -
           python3.12 -I -m venv /tmp/check
           py=/tmp/check/bin/python
           "$py" -I -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: /out/*.whl
@@ -618,10 +631,14 @@ jobs:
               deps = subprocess.check_output(["ldd", str(lib)], env=dict(os.environ, LD_PRELOAD=str(metrics)),
                                              text=True, stderr=subprocess.STDOUT)
               print(name, deps)
-              check("not found" not in deps and "/stub/" not in deps, "Unresolved or stub dependency")
+              check("not found" not in deps and not any(x in deps for x in
+                    ("/stub/", "/devlib/", "/simulator/", "/lib64/device/")), "Unresolved or stub dependency")
               handles.append(ctypes.CDLL(str(lib), mode=os.RTLD_NOW | os.RTLD_LOCAL))
           mapped = {Path(line.split()[-1]).resolve() for line in Path("/proc/self/maps").read_text().splitlines()
                     if "/" in line}
+          hal = Path("/opt/host-hal/libascend_hal.so")
+          check({p for p in mapped if p.name == hal.name} == {hal}, "Unexpected or missing 910B host HAL")
+          print("HOST_HAL_MAPPED", hal, hashlib.sha256(hal.read_bytes()).hexdigest())
           for lib in [metrics, *(store / n for n in names)]:
               check({p for p in mapped if p.name == lib.name} == {lib.resolve()}, "Wrong mapping: " + lib.name)
               print("LOADED", lib)
@@ -675,7 +692,8 @@ jobs:
             audit/install_manifest_ucm.txt
             audit/auditwheel.txt
             audit/toolchain.txt
-            audit/hal-paths.txt
+            audit/host-hal.txt
+            audit/cann-host-ldd.txt
             install.log
           retention-days: 7
           if-no-files-found: ignore
