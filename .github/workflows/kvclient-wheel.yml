@@ -385,8 +385,34 @@ jobs:
           } | tee /audit/toolchain.txt
           test "$("$CXX" -dumpfullversion -dumpversion)" = 11.5.0
           test "$("$CXX" -dumpmachine | cut -d- -f1)" = aarch64
+          export CMAKE_TOOLCHAIN_FILE=/tmp/wheel-targets.cmake
+          cat >"$CMAKE_TOOLCHAIN_FILE" <<'CMAKE'
+          # Wheel builds have no hardware driver. The standalone device-test executable
+          # has no install rule for this product and pulls in the host HAL at link time.
+          # Leave every library and its original compile/link flags untouched.
+          if(EXISTS "${CMAKE_SOURCE_DIR}/kv_semantics/kv_test/CMakeLists.txt")
+            include_guard(GLOBAL)
+            function(kvclient_wheel_targets)
+              if(TARGET kv-test)
+                get_target_property(kind kv-test TYPE)
+                if(NOT kind STREQUAL "EXECUTABLE")
+                  message(FATAL_ERROR "Unexpected kv-test target type")
+                endif()
+                set_property(TARGET kv-test PROPERTY EXCLUDE_FROM_ALL TRUE)
+                message(STATUS "Wheel target selection: excluding standalone kv-test executable")
+              endif()
+            endfunction()
+            cmake_language(DEFER CALL kvclient_wheel_targets)
+          endif()
+          CMAKE
+          find /usr/local/Ascend -name 'libascend_hal.so*' -print | tee /audit/hal-paths.txt
           if ! python3.12 -m build --no-isolation --wheel --outdir /tmp/raw > /audit/build.log 2>&1; then
-            grep -m 4 -E 'error:|CMake Error|fatal:|^ERROR' /audit/build.log || true
+            grep -m 10 -E 'error:|CMake Error|fatal:|^ERROR|ld: |undefined reference|not found|Error [1-9]' /audit/build.log || true
+            for f in CMakeCache.txt compile_commands.json install_manifest_ucm.txt; do
+              for path in build/temp.*/v1/"$f"; do
+                if test -f "$path"; then cp "$path" /audit/; fi
+              done
+            done
             tail -n 50 /audit/build.log
             exit 1
           fi
@@ -421,6 +447,8 @@ jobs:
               check(cache.get(k) == v, f"{k}={v}, observed {cache.get(k)!r}")
           log = (audit / "build.log").read_text(errors="replace").splitlines()
           install = (tree / "install_manifest_ucm.txt").read_text().splitlines()
+          check(not any("Linking CXX executable kv-test" in line for line in log), "standalone tool excluded")
+          check(not any(p.endswith("/kv-test") for p in install), "no CLI in Wheel install")
           links = [line for line in log if " -shared " in line and " -o " in line]
           for lib in libs:
               matches = [line for line in links if re.search(r" -o (?:\S*/)?" + re.escape(lib) + r"(?:\s|$)", line)]
@@ -477,6 +505,8 @@ jobs:
                                                 f"{key}: {value}".encode(), head, flags=re.M)
                           check(count == 1, f"unique {key}")
                       content = head + sep + body
+                  if PurePosixPath(path).name in ("kv-test", "libascend_hal.so"):
+                      raise SystemExit("Device CLI or hardware driver in Wheel: " + path)
                   if path in expected:
                       raise SystemExit("Duplicate wheel entry: " + path)
                   if content.startswith(b"\x7fELF") or path.endswith(".so"):
@@ -533,6 +563,9 @@ jobs:
           set -euo pipefail
           cd "$(mktemp -d)"
           unset PYTHONPATH LD_PRELOAD
+          echo "Checking the runtime dependencies from the unmodified CANN image"
+          ldd "$ASCEND_HOME_PATH/lib64/libascendcl.so" | grep -E 'not found|libascend_hal|libascend_dump' || true
+          ldd "$ASCEND_HOME_PATH/lib64/libruntime.so" | grep -E 'not found|libascend_hal|libascend_dump' || true
           python3.12 -I -m venv /tmp/check
           py=/tmp/check/bin/python
           "$py" -I -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: /out/*.whl
@@ -642,6 +675,7 @@ jobs:
             audit/install_manifest_ucm.txt
             audit/auditwheel.txt
             audit/toolchain.txt
+            audit/hal-paths.txt
             install.log
           retention-days: 7
           if-no-files-found: ignore
