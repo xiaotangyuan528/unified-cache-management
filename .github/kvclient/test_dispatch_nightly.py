@@ -169,10 +169,9 @@ class DispatchTests(unittest.TestCase):
             ("/contents/" + d.FILE, "content", ""),
             (d.WORKFLOW + "/runs", "total_count", 1),
         ):
-            with patch.dict(self.responses[path], {key: value}), self.assertRaises(
-                d.CheckError
-            ):
-                d.dispatch(self.api, run=True)
+            with patch.dict(self.responses[path], {key: value}):
+                with self.assertRaises(d.CheckError):
+                    d.dispatch(self.api, run=True)
         self.assertEqual(self.posts(), [])
 
     def test_day_or_branch_change(self):
@@ -206,10 +205,9 @@ class DispatchTests(unittest.TestCase):
             self.assertNotIn("sensitive", str(caught.exception))
             self.assertEqual(len(self.posts()), 1)
 
+    @patch.dict(os.environ, {"GH_TOKEN": "test-only"}, clear=True)
     def test_injected_credential_takes_priority(self):
-        with patch.dict(
-            os.environ, {"GH_TOKEN": "test-only"}, clear=True
-        ), patch.object(d.subprocess, "run") as run:
+        with patch.object(d.subprocess, "run") as run:
             self.assertEqual(d.credential(), "test-only")
             run.assert_not_called()
 
