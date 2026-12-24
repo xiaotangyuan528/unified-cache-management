@@ -34,12 +34,16 @@ on:
         description: PR number for pr-head only
         type: string
         default: ''
+      daily_date:
+        description: Beijing YYYYMMDD for the once-daily A5 dispatcher. Leave empty for manual builds.
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: kvclient-wheel-${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.target == 'nightly')) && 'nightly' || github.run_id }}
+  group: kvclient-wheel-${{ ((github.event_name == 'schedule' && vars.KVCLIENT_NIGHTLY_TRIGGER != 'external') || (github.event_name == 'workflow_dispatch' && inputs.target == 'nightly')) && 'nightly' || github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -55,7 +59,7 @@ jobs:
     if: >-
       github.repository == 'xiaotangyuan528/unified-cache-management' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      (github.event_name == 'schedule' ||
+      ((github.event_name == 'schedule' && vars.KVCLIENT_NIGHTLY_TRIGGER != 'external') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'nightly'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -63,6 +67,7 @@ jobs:
       contents: write
     outputs:
       slots: ${{ steps.list.outputs.slots }}
+      published: ${{ steps.list.outputs.published }}
     steps:
       - id: list
         name: Read occupied nightly tags including private drafts
@@ -73,6 +78,7 @@ jobs:
           import json, os, re, subprocess
           root = "repos/" + os.environ["GITHUB_REPOSITORY"]
           slots = {}
+          published = {}
           for collection, key in (("releases", "tag_name"), ("tags", "name")):
               pages = json.loads(subprocess.check_output([
                   "gh", "api", "--method", "GET", "--paginate", "--slurp",
@@ -83,13 +89,17 @@ jobs:
                       if m:
                           slot = (m[1] or "") + m[2]
                           slots[slot] = max(slots.get(slot, 0), int(m[3] or 1))
+                          if collection == "releases" and not entry["draft"]:
+                              published[slot] = entry["tag_name"]
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("slots=" + json.dumps(slots, separators=(",", ":")), file=output)
+              print("published=" + json.dumps(published, separators=(",", ":")), file=output)
 
   plan:
     needs: inventory
     if: >-
       !cancelled() && (needs.inventory.result == 'success' || needs.inventory.result == 'skipped') &&
+      (github.event_name != 'schedule' || vars.KVCLIENT_NIGHTLY_TRIGGER != 'external') &&
       (github.event_name != 'push' || github.repository == 'xiaotangyuan528/unified-cache-management') &&
       (github.event_name != 'issue_comment' ||
        (github.event.issue.pull_request && startsWith(github.event.comment.body, '/kvclient-build')))
@@ -112,6 +122,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SLOTS: ${{ needs.inventory.outputs.slots }}
+          PUBLISHED: ${{ needs.inventory.outputs.published }}
+          ENABLED: ${{ vars.KVCLIENT_NIGHTLY_PUBLISH }}
           SCHEDULE_CHIP: ${{ github.event_name == 'schedule' && vars.KVCLIENT_NIGHTLY_CHIP || 'A2' }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
@@ -131,6 +143,7 @@ jobs:
           attempt = int(env["GITHUB_RUN_ATTEMPT"])
           dispatch = data.get("inputs") or {}
           target = dispatch.get("target", "")
+          daily_date = dispatch.get("daily_date", "")
           base = env["KVCLIENT_BASE_VERSION"]
           default = "refs/heads/" + data["repository"]["default_branch"]
 
@@ -177,6 +190,10 @@ jobs:
           elif event == "workflow_dispatch":
               chip = dispatch.get("chip") or "A2"
           require(chip in ("A2", "A5"), "Select A2 or A5 via KVCLIENT_NIGHTLY_CHIP (schedule) or chip (manual)")
+          if daily_date:
+              require(event == "workflow_dispatch" and target == "nightly" and chip == "A5" and
+                      re.fullmatch(r"[0-9]{8}", daily_date), "daily_date requires an A5 Nightly dispatch")
+              require(env.get("ENABLED") == "true", "Nightly publication is not enabled")
           require(chip == "A2" or event == "schedule" or target in ("preview", "nightly"),
                   "A5 only supports preview and nightly. PR checks use A2.")
           if event == "pull_request" or event == "issue_comment" or target == "pr-head":
@@ -249,6 +266,11 @@ jobs:
                           "Missing trusted nightly inventory")
                   # Do not give a version to the plan. The actual build attempt owns its number.
                   slot = ("a5-" if chip == "A5" else "") + date
+                  if event == "schedule" or daily_date:
+                      require(not daily_date or daily_date == date, "Beijing business date changed before dispatch")
+                      prior = json.loads(env["PUBLISHED"]).get(slot)
+                      if prior:
+                          skip("Already published for this chip and date: " + prior)
                   output("occupied", str(json.loads(env["SLOTS"]).get(slot, 0)))
                   label, version = "nightly", None
               else:
@@ -516,7 +538,11 @@ jobs:
               check(cache.get("KV_CLIENT_SUPPORTS_REGISTER_PIN") == "OFF", "KV_CLIENT_SUPPORTS_REGISTER_PIN=OFF")
           log = (audit / "build.log").read_text(errors="replace").splitlines()
           install = (tree / "install_manifest_ucm.txt").read_text().splitlines()
-          check(not any(p.endswith("/kv-test") for p in install), "no CLI in Wheel install")
+          check(not any(p.endswith("/kv-test") for p in install), "no kv-test in CMake install")
+          # Upstream #2026 installs an offline sizing executable alongside the five runtime libraries.
+          sizing = "ucm/store/asu/kv_ns_size_tool"
+          staged = [p for p in install if Path(p).name == "kv_ns_size_tool"]
+          check(len(staged) <= 1 and all(p.endswith("/" + sizing) for p in staged), "sizing CLI install path")
           links = [line for line in log if " -shared " in line and " -o " in line]
           for lib in libs:
               matches = [line for line in links if re.search(r" -o (?:\S*/)?" + re.escape(lib) + r"(?:\s|$)", line)]
@@ -547,7 +573,7 @@ jobs:
           check(transport and all("-DUCM_ASU_ENABLE_FAKE_PROVIDER=1" in c for c in transport), "FAKE transport")
           check(not any(re.search(r"UCM_ASU_ENABLE_(?!FAKE)\w+_PROVIDER", c) for c in transport), "no extra provider")
 
-          # Re-identify only package metadata. Never patch sources, recompile KV Client or replace ELFs.
+          # Re-identify metadata and omit only the offline SDK CLI. Never replace an upstream library.
           (raw,) = Path("/tmp/raw").glob("*.whl")
           (ucm_version,) = re.findall(r"^UCM_VERSION=(\S+)$", Path("version.ini").read_text(), re.M)
           old = "uc_manager-" + ucm_version
@@ -556,6 +582,7 @@ jobs:
           check(raw.name == old + abi, f"source wheel {raw.name}")
           dest = Path("/out", new + abi)
           expected = {}
+          omitted = False
           extra_ucm = set() if kv_pin else {"ucm/store/cache/libcachestore.so", "ucm/store/delegator/libdelegator_store.so"}
           with WheelFile(str(raw)) as source, WheelFile(str(dest), "w") as output:
               for member in source.infolist():
@@ -569,6 +596,17 @@ jobs:
                   content = source.read(member)
                   if sha(content) == "e84b2bf240bfab3412193bcdf7415b2eb8cf64a2fdca52a2ab0ff7f587a538c9":
                       raise SystemExit("Host HAL cannot be distributed inside the Wheel")
+                  if PurePosixPath(path).name == "kv_ns_size_tool":
+                      check(path == sizing and staged and not omitted, "unique upstream sizing CLI")
+                      executable = ELFFile(io.BytesIO(content))
+                      check(executable["e_machine"] == "EM_AARCH64" and executable.elfclass == 64 and
+                            (executable["e_type"] == "ET_EXEC" or
+                             (executable["e_type"] == "ET_DYN" and
+                              any(s["p_type"] == "PT_INTERP" for s in executable.iter_segments()))),
+                            "ARM64 sizing executable")
+                      print("Omitting offline CLI", path, sha(content))
+                      omitted = True
+                      continue
                   if path.startswith((old + ".dist-info/", old + ".data/")):
                       path = new + path[len(old):]
                   if path == new + ".dist-info/METADATA":
@@ -616,6 +654,7 @@ jobs:
                   output.writestr(entry, content)
 
           with WheelFile(str(dest)) as result:
+              check(omitted == bool(staged) and sizing not in result.namelist(), "sizing CLI excluded")
               check(set(result.namelist()) == set(expected) | {new + ".dist-info/RECORD"}, "wheel members")
               info = new + ".dist-info/"
               check(info + "METADATA" in expected and info + "WHEEL" in expected, "Wheel metadata present")
@@ -673,6 +712,8 @@ jobs:
           with zipfile.ZipFile(wheel) as z:
               (record,) = [f for f in z.namelist() if f.endswith(".dist-info/RECORD")]
               rows = list(csv.reader(z.read(record).decode().splitlines()))
+              check(not any(Path(row[0]).name in {"kv_ns_size_tool", "kv-test"} for row in rows),
+                    "Unexpected CLI in final RECORD")
               check(len(rows) == len(set(z.namelist())) == len(z.namelist()) and
                     {r[0] for r in rows} == set(z.namelist()), "RECORD membership mismatch")
               for path, digest, size in rows:
@@ -693,6 +734,8 @@ jobs:
                 "ucm was not loaded from this venv")
           metrics = package / "shared/metrics/libmetrics.so"
           store = package / "store/asu"
+          for tool in ("kv_ns_size_tool", "kv-test"):
+              check(not os.path.lexists(store / tool), "Unexpected installed CLI: " + tool)
           names = ("libasustore.so", "libkv_client.so", "libkv_transport.so",
                    "libkv_metrics.so", "libkv_metrics_ucm_adapter.so")
           handles = []
@@ -823,6 +866,7 @@ jobs:
           DIGEST: ${{ needs.build.outputs.digest }}
           # Keep the original plan's target on publish-only retries.
           REQUESTED_CHIP: ${{ needs.plan.outputs.chip }}
+          ONCE_DAILY: ${{ github.event_name == 'schedule' || inputs.daily_date != '' }}
           MANIFEST: ${{ needs.build.outputs.manifest }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         shell: python3 -I {0}
@@ -902,7 +946,17 @@ jobs:
               refs = api(root + "/git/matching-refs/tags/" + tag)
               return any(r["ref"] == "refs/tags/" + tag for r in refs)
 
-          releases = [r for r in api(root + "/releases?per_page=100", pages=True) if r["tag_name"] == tag]
+          visible = api(root + "/releases?per_page=100", pages=True)
+          # A publish-only retry can reuse an old plan. Do not publish a second automatic tag.
+          if env["ONCE_DAILY"] == "true":
+              family = rf"kvclient-nightly/{stream}-{day}(?:-[0-9]+)?"
+              for prior in visible:
+                  if not prior["draft"] and prior["tag_name"] != tag and re.fullmatch(family, prior["tag_name"]):
+                      print("Another Nightly is already public for this chip and date:", prior["tag_name"])
+                      with open(env["GITHUB_OUTPUT"], "a") as output:
+                          print("duplicate=true", file=output)
+                      raise SystemExit(0)
+          releases = [r for r in visible if r["tag_name"] == tag]
           if releases:
               release, = releases
               require(release["prerelease"] and release["body"].replace("\r\n", "\n") == marker and
@@ -972,6 +1026,7 @@ jobs:
               print("urls=" + json.dumps(urls, separators=(",", ":")), file=output)
           print(current["html_url"])
       - name: Read all three published assets back without credentials
+        if: steps.publish.outputs.duplicate != 'true'
         shell: python3 -I {0}
         env:
           URLS: ${{ steps.publish.outputs.urls }}
