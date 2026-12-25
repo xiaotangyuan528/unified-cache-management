@@ -2,6 +2,7 @@
 
 import base64
 import io
+import itertools
 import json
 import os
 import sys
@@ -79,6 +80,38 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("2026-12-23T16%3A00%3A00Z", self.calls[-1][1])
         self.assertEqual(self.posts(), [])
 
+    def test_standalone_capability_and_legacy_rollback(self):
+        content = self.responses["/contents/" + d.FILE]
+        source = base64.b64decode(content["content"])
+        marker = b"KVCLIENT_DISPATCH_API: '1'"
+        for data, compatible in (
+            (source.replace(marker, b""), True),
+            (source.replace(b"kv_ns_size_tool", b"moved"), True),
+            (source.replace(marker, b"KVCLIENT_DISPATCH_API: '2'"), False),
+            (source + b"\n  " + marker, False),
+            (source.replace(b"daily_date:", b"# daily_date:"), False),
+            (source.replace(b"vars.KVCLIENT_NIGHTLY_TRIGGER", b"disabled"), False),
+        ):
+            content["content"] = base64.b64encode(data).decode()
+            if compatible:
+                self.assertEqual(d.dispatch(self.api)["status"], "ready")
+            else:
+                with self.assertRaises(d.CheckError):
+                    d.dispatch(self.api, run=True)
+        self.assertEqual(self.posts(), [])
+
+    def test_full_pages_never_authorize_an_unchecked_dispatch(self):
+        for count in (999, 1000, 1001, 2499, 2500):
+            pages = iter(
+                [list(range(100))] * (count // 100) + [list(range(count % 100))]
+            )
+            rows = d.pages(lambda _: next(pages), "/releases")
+            if count < 2500:
+                self.assertEqual(len(list(rows)), count)
+            else:
+                with self.assertRaises(d.CheckError):
+                    list(rows)
+
     def test_scope_and_redirects(self):
         for path in ("", "/releases", d.WORKFLOW, "https://example.org"):
             with self.assertRaises(d.CheckError):
@@ -133,10 +166,26 @@ class DispatchTests(unittest.TestCase):
                 "assets": assets,
             }
         ]
+        self.responses["/releases"][0]["target_commitish"] = self.sha
+        self.responses["/actions/runs/65"] = dict(
+            id=65,
+            path=d.FILE,
+            head_branch=d.REF,
+            head_sha=self.sha,
+            event="workflow_dispatch",
+            status="completed",
+            conclusion="success",
+            created_at="2026-12-23T18:03:00Z",
+            head_repository={"full_name": d.REPO},
+            repository={"full_name": d.REPO},
+        )
         result = d.dispatch(self.api, run=True)
         self.assertEqual(
             (result["status"], result["run_id"]), ("already_published", 65)
         )
+        row = self.responses["/releases"][0]
+        with patch.dict(row, body=row["body"] * 2), self.assertRaises(d.CheckError):
+            d.dispatch(self.api, run=True)
         assets.pop()
         with self.assertRaises(d.CheckError):
             d.dispatch(self.api, run=True)
@@ -210,6 +259,70 @@ class DispatchTests(unittest.TestCase):
         with patch.object(d.subprocess, "run") as run:
             self.assertEqual(d.credential(), "test-only")
             run.assert_not_called()
+
+    def test_highest_not_first(self):
+        start = datetime(2026, 12, 25, tzinfo=d.BEIJING)
+        for order in itertools.permutations((1, 2, 10)):
+            for condition in ("ok", "missing", "draft", "running", "failed"):
+                rows = []
+                for n in order:
+                    tag = "kvclient-nightly/a5-develop-20261225" + (
+                        f"-{n}" if n > 1 else ""
+                    )
+                    version = f"0.1.0.dev20261225{n:03d}+develop.a5"
+                    names = (
+                        "wheel-result.json",
+                        "SHA256SUMS",
+                        f"uc_manager_kvclient_fake-{version}-cp312-cp312-linux_aarch64.whl",
+                    )
+                    if condition == "missing" and n == 10:
+                        names = names[:2]
+                    rows.append(
+                        dict(
+                            tag_name=tag,
+                            draft=condition == "draft" and n == 10,
+                            prerelease=True,
+                            target_commitish="a" * 40,
+                            body=f"Run: {d.WEB}/actions/runs/{n}\n",
+                            assets=[
+                                dict(name=name, size=12, state="uploaded")
+                                for name in names
+                            ],
+                        )
+                    )
+
+                def api(path):
+                    if path.startswith("/releases?"):
+                        return rows
+                    rid = 2 if condition == "draft" else 10
+                    self.assertEqual(path, "/actions/runs/" + str(rid))
+                    return dict(
+                        id=rid,
+                        path=d.FILE,
+                        head_branch=d.REF,
+                        head_sha="a" * 40,
+                        event="schedule",
+                        repository={"full_name": d.REPO},
+                        head_repository={"full_name": d.REPO},
+                        created_at="2026-12-24T20:00:00Z",
+                        status="queued" if condition == "running" else "completed",
+                        conclusion="failure" if condition == "failed" else "success",
+                    )
+
+                if condition in ("missing", "failed"):
+                    with self.assertRaises(d.CheckError):
+                        d.covered(api, start, "20261225")
+                else:
+                    r = d.covered(api, start, "20261225")
+                    self.assertEqual(r["run_id"], 2 if condition == "draft" else 10)
+                    self.assertEqual(
+                        r["status"],
+                        (
+                            "in_progress"
+                            if condition == "running"
+                            else "already_published"
+                        ),
+                    )
 
 
 if __name__ == "__main__":

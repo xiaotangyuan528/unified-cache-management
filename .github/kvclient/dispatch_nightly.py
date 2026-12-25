@@ -126,7 +126,7 @@ def client(token):
 
 
 def pages(api, path, key=None, **params):
-    for page in range(1, 11):
+    for page in range(1, (25 if path == "/releases" else 10) + 1):
         query = urllib.parse.urlencode(dict(params, per_page=100, page=page))
         data = api(f"{path}?{query}")
         rows = data[key] if key else data
@@ -147,19 +147,29 @@ def run_info(run_id):
 
 
 def covered(api, start, day):
-    tag = rf"kvclient-nightly/a5-develop-{day}(?:-[0-9]+)?"
-    for release in pages(api, "/releases"):
-        if release["draft"] or not re.fullmatch(tag, release["tag_name"]):
+    prefix = f"kvclient-nightly/a5-develop-{day}"
+    public = {}
+    for row in pages(api, "/releases"):
+        if row["draft"] or not row["tag_name"].startswith(prefix):
             continue
-        link = re.search(
-            rf"(?m)^Run: {re.escape(WEB)}/actions/runs/([0-9]+)\r?$",
+        suffix = row["tag_name"][len(prefix) :]
+        if suffix and not re.fullmatch(r"-[1-9][0-9]{0,2}", suffix):
+            raise CheckError("Invalid release sequence")
+        seq = int(suffix[1:] or 1)
+        if (seq == 1 and suffix) or seq in public:
+            raise CheckError("Noncanonical or duplicate A5 tag")
+        public[seq] = row
+    if public:
+        release = public[max(public)]
+        owners = re.findall(
+            rf"(?m)^Run: {re.escape(WEB)}/actions/runs/([1-9][0-9]*)\r?$",
             release.get("body") or "",
         )
         assets = release["assets"]
         names = {a["name"] for a in assets}
         if (
             not release["prerelease"]
-            or not link
+            or len(owners) != 1
             or len(assets) != 3
             or not {"wheel-result.json", "SHA256SUMS"} < names
             or not any(n.endswith("-cp312-cp312-linux_aarch64.whl") for n in names)
@@ -168,10 +178,39 @@ def covered(api, start, day):
             raise CheckError(
                 "Existing A5 release is incomplete or unrecognized; inspect it first"
             )
+        rid = int(owners[0])
+        run = api(f"/actions/runs/{rid}")
+        if (
+            run.get("id") != rid
+            or run.get("path") != FILE
+            or run.get("head_branch") != REF
+            or run.get("event") not in ("schedule", "workflow_dispatch")
+            or run.get("head_sha") != release.get("target_commitish")
+            or not re.fullmatch("[0-9a-f]{40}", run.get("head_sha") or "")
+            or run.get("repository", {}).get("full_name") != REPO
+            or run.get("head_repository", {}).get("full_name") != REPO
+        ):
+            raise CheckError("Unexpected existing producer run")
+        created = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+        if not created.tzinfo or created.astimezone(BEIJING).strftime("%Y%m%d") != day:
+            raise CheckError("Existing producer day mismatch")
+        if run["status"] in {
+            "queued",
+            "in_progress",
+            "pending",
+            "requested",
+            "waiting",
+        }:
+            return {"status": "in_progress", **run_info(rid)}
+        if run["status"] != "completed" or run["conclusion"] != "success":
+            raise CheckError(
+                "Public release did not pass the producer run; inspect before recovery"
+            )
+        # A duplicate-suppression receipt. Full delivery acceptance belongs to the nightly reader.
         return {
             "status": "already_published",
             "tag": release["tag_name"],
-            **run_info(int(link[1])),
+            **run_info(rid),
         }
     since = start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for row in pages(
@@ -204,9 +243,20 @@ def dispatch(api, *, run=False):
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise CheckError("Invalid develop SHA")
     source = base64.b64decode(api(f"/contents/{FILE}?ref={sha}")["content"])
-    if not all(
-        x in source
-        for x in (b"daily_date:", b"KVCLIENT_NIGHTLY_TRIGGER", b"kv_ns_size_tool")
+    # Keep this file runnable alone, including on hosts with no YAML parser.
+    # The workflow tests also parse and check the actual inputs and run titles.
+    active = [
+        line.strip()
+        for line in source.splitlines()
+        if not line.lstrip().startswith(b"#")
+    ]
+    markers = [line for line in active if line.startswith(b"KVCLIENT_DISPATCH_API:")]
+    known = markers == [b"KVCLIENT_DISPATCH_API: '1'"]
+    legacy = not markers and any(b"kv_ns_size_tool" in line for line in active)
+    if not (
+        b"daily_date:" in active
+        and any(b"vars.KVCLIENT_NIGHTLY_TRIGGER" in line for line in active)
+        and (known or legacy)
     ):
         raise CheckError(
             "Deploy the updated workflow to develop before using this entry"
