@@ -1,0 +1,24 @@
+{
+  "tag_prefix": "kvclient-nightly",
+  "workflow_file": ".github/workflows/kvclient-wheel.yml",
+  "workflow_branch": "develop",
+  "base_version": "0.1.0",
+  "distribution": "uc-manager-kvclient-fake",
+  "targets": {
+    "a2": {
+      "chip": "A2",
+      "cann": "9.1.0",
+      "builder_digest": "sha256:7f4a0c0454393a99b696b7b941ae855a97928a470a659b4c0159c25bc54aa00f",
+      "runtime_digest": "sha256:7f4a0c0454393a99b696b7b941ae855a97928a470a659b4c0159c25bc54aa00f"
+    },
+    "a5": {
+      "variant": "a5",
+      "chip": "A5",
+      "cann": "9.1.0",
+      "builder_digest": "sha256:7f4a0c0454393a99b696b7b941ae855a97928a470a659b4c0159c25bc54aa00f",
+      "runtime_digest": "sha256:7f4a0c0454393a99b696b7b941ae855a97928a470a659b4c0159c25bc54aa00f",
+      "ucm_register_pin": true,
+      "kv_client_register_pin": false
+    }
+  }
+}

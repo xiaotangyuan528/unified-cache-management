@@ -1,0 +1,123 @@
+"""Check the installed distribution and actual runtime mappings in the second container."""
+
+import csv
+import ctypes
+import hashlib
+import importlib.metadata as metadata
+import json
+import os
+import platform
+import subprocess
+import sys
+import zipfile
+from base64 import urlsafe_b64encode
+from pathlib import Path
+
+
+def check(ok, reason):
+    if not ok:
+        raise SystemExit(reason)
+
+
+check(
+    platform.machine() == "aarch64" and sys.version_info[:2] == (3, 12),
+    "Unexpected runtime",
+)
+spec = json.loads(os.environ["SPEC"])
+actual = json.loads(Path("/out/wheel-result.json").read_text())
+check(all(actual.get(k) == v for k, v in spec.items()), "Manifest identity changed")
+dist = metadata.distribution(spec["distribution"])
+check(
+    dist.metadata["Name"] == spec["distribution"] and dist.version == spec["version"],
+    "Bad METADATA",
+)
+(wheel,) = Path("/out").glob("*.whl")
+with zipfile.ZipFile(wheel) as z:
+    (record,) = [f for f in z.namelist() if f.endswith(".dist-info/RECORD")]
+    rows = list(csv.reader(z.read(record).decode().splitlines()))
+    check(
+        not any(Path(row[0]).name in {"kv_ns_size_tool", "kv-test"} for row in rows),
+        "Unexpected CLI in final RECORD",
+    )
+    check(
+        len(rows) == len(set(z.namelist())) == len(z.namelist())
+        and {r[0] for r in rows} == set(z.namelist()),
+        "RECORD membership mismatch",
+    )
+    for path, digest, size in rows:
+        if path == record:
+            check(not digest and not size, "RECORD self-entry")
+            continue
+        b = z.read(path)
+        h = urlsafe_b64encode(hashlib.sha256(b).digest()).rstrip(b"=").decode()
+        check(digest == "sha256=" + h and str(len(b)) == size, "Bad RECORD: " + path)
+        if (
+            path == "ucm/__init__.py"
+            or path.endswith(".so")
+            or b.startswith(b"\x7fELF")
+        ):
+            installed = dist.locate_file(path)
+            check(
+                not installed.is_symlink()
+                and dist.locate_file("ucm").resolve() in installed.resolve().parents
+                and installed.read_bytes() == b,
+                "Installed payload differs from the frozen Wheel: " + path,
+            )
+
+import ucm
+
+# Same prerequisite as UCM's pipeline connector. No external store or NPU required.
+from ucm.shared.metrics import ucmmetrics
+
+package = Path(ucm.__file__).resolve().parent
+check(
+    package == dist.locate_file("ucm").resolve() and package.is_relative_to(sys.prefix),
+    "ucm was not loaded from this venv",
+)
+metrics = package / "shared/metrics/libmetrics.so"
+store = package / "store/asu"
+for tool in ("kv_ns_size_tool", "kv-test"):
+    check(not os.path.lexists(store / tool), "Unexpected installed CLI: " + tool)
+names = (
+    "libasustore.so",
+    "libkv_client.so",
+    "libkv_transport.so",
+    "libkv_metrics.so",
+    "libkv_metrics_ucm_adapter.so",
+)
+handles = []
+for name in names:
+    lib = store / name
+    deps = subprocess.check_output(
+        ["ldd", str(lib)],
+        env=dict(os.environ, LD_PRELOAD=str(metrics)),
+        text=True,
+        stderr=subprocess.STDOUT,
+    )
+    print(name, deps)
+    check(
+        "not found" not in deps
+        and not any(
+            x in deps for x in ("/stub/", "/devlib/", "/simulator/", "/lib64/device/")
+        ),
+        "Unresolved or stub dependency",
+    )
+    handles.append(ctypes.CDLL(str(lib), mode=os.RTLD_NOW | os.RTLD_LOCAL))
+mapped = {
+    Path(line.split()[-1]).resolve()
+    for line in Path("/proc/self/maps").read_text().splitlines()
+    if "/" in line
+}
+hal = Path("/opt/host-hal/libascend_hal.so")
+check(
+    {p for p in mapped if p.name == hal.name} == {hal},
+    "Unexpected or missing 910B host HAL",
+)
+print("HOST_HAL_MAPPED", hal, hashlib.sha256(hal.read_bytes()).hexdigest())
+for lib in [metrics, *(store / n for n in names)]:
+    check(
+        {p for p in mapped if p.name == lib.name} == {lib.resolve()},
+        "Wrong mapping: " + lib.name,
+    )
+    print("LOADED", lib)
+print("INSTALL_OK", dist.metadata["Name"], dist.version, package)
