@@ -14,7 +14,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml
-
 from test_dispatch_nightly import d, public_fixture
 
 FILE = ".github/workflows/kvclient-wheel.yml"
@@ -462,8 +461,9 @@ class WorkflowTests(unittest.TestCase):
                 self.step("publish", **args, NIGHTLY_CHIP=other)
             with self.assertRaisesRegex(SystemExit, "not enabled"):
                 self.step("publish", **args, ENABLED="false")
-            with patch.dict(own, body="edited"), self.assertRaisesRegex(
-                SystemExit, "identity conflict"
+            with (
+                patch.dict(own, body="edited"),
+                self.assertRaisesRegex(SystemExit, "identity conflict"),
             ):
                 self.step("publish", **args)
             urls = self.step("publish", **args)["urls"]
