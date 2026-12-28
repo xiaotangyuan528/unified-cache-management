@@ -16,6 +16,59 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_nightly as d  # noqa: E402
 
 
+def owner_run(rid, chip, event, day, sha):
+    target = "nightly" if event == "workflow_dispatch" else "schedule"
+    return dict(
+        id=rid,
+        run_attempt=1,
+        path=d.FILE,
+        head_branch=d.REF,
+        head_sha=sha,
+        event=event,
+        display_title=f"KV Client {chip} FAKE / {target} / develop",
+        status="completed",
+        conclusion="success",
+        created_at=f"{day[:4]}-{day[4:6]}-{day[6:]}T01:00:00Z",
+        head_repository={"full_name": d.REPO},
+        repository={"full_name": d.REPO},
+    )
+
+
+def public_fixture(chip, n, day, sha):
+    """A completed release, its original workflow and a lightweight tag."""
+    stem = "a5-develop" if chip == "A5" else "develop"
+    suffix = ".a5" if chip == "A5" else ""
+    version = f"0.1.0.dev{day}{n:03d}+develop{suffix}"
+    tag = f"kvclient-nightly/{stem}-{day}" + (f"-{n}" if n > 1 else "")
+    names = (
+        "wheel-result.json",
+        "SHA256SUMS",
+        f"uc_manager_kvclient_fake-{version}-cp312-cp312-linux_aarch64.whl",
+    )
+    release = dict(
+        id=100 + n,
+        tag_name=tag,
+        draft=False,
+        prerelease=True,
+        target_commitish=sha,
+        body=f"Workflow: {sha}\r\nRun: {d.WEB}/actions/runs/{n}\r\n",
+        assets=[
+            dict(
+                name=name,
+                id=i,
+                state="uploaded",
+                size=8,
+                digest="sha256:" + "c" * 64,
+                browser_download_url=f"{d.WEB}/releases/download/{tag}/{name}",
+            )
+            for i, name in enumerate(names, start=1)
+        ],
+    )
+    owner = owner_run(n, chip, "workflow_dispatch", day, sha)
+    ref = dict(ref=f"refs/tags/{tag}", object=dict(type="commit", sha=sha))
+    return release, owner, ref
+
+
 class DispatchTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
@@ -71,38 +124,13 @@ class DispatchTests(unittest.TestCase):
         return [c for c in self.calls if c[0] == "POST"]
 
     def owner(self, rid=65, chip="A5", event="workflow_dispatch"):
-        target = "nightly" if event == "workflow_dispatch" else "schedule"
-        return dict(
-            id=rid,
-            path=d.FILE,
-            head_branch=d.REF,
-            head_sha=self.sha,
-            event=event,
-            display_title=f"KV Client {chip} FAKE / {target} / develop",
-            status="completed",
-            conclusion="success",
-            created_at="2026-12-23T18:03:00Z",
-            head_repository={"full_name": d.REPO},
-            repository={"full_name": d.REPO},
-        )
+        return owner_run(rid, chip, event, "20261224", self.sha)
 
     def release(self, chip, n):
-        stem = "a5-develop" if chip == "A5" else "develop"
-        suffix = ".a5" if chip == "A5" else ""
-        version = f"0.1.0.dev20261224{n:03d}+develop{suffix}"
-        names = (
-            "wheel-result.json",
-            "SHA256SUMS",
-            f"uc_manager_kvclient_fake-{version}-cp312-cp312-linux_aarch64.whl",
-        )
-        return dict(
-            tag_name=f"kvclient-nightly/{stem}-20261224" + (f"-{n}" if n > 1 else ""),
-            draft=False,
-            prerelease=True,
-            target_commitish=self.sha,
-            body=f"Source: test\r\nRun: {d.WEB}/actions/runs/{n}\r\n",
-            assets=[dict(name=name, state="uploaded", size=8) for name in names],
-        )
+        release, owner, ref = public_fixture(chip, n, "20261224", self.sha)
+        self.responses[f"/actions/runs/{n}"] = owner
+        self.responses["/git/ref/tags/" + release["tag_name"]] = ref
+        return release
 
     def test_root_get_and_default_are_read_only(self):
         result = d.dispatch(self.api)
@@ -215,6 +243,80 @@ class DispatchTests(unittest.TestCase):
         release["assets"].pop()
         with self.assertRaises(d.CheckError):
             d.dispatch(self.api, run=True)
+        self.assertEqual(self.posts(), [])
+
+    def test_public_asset_index_and_encoded_paths(self):
+        for chip in ("A2", "A5"):
+            release = self.release(chip, 10)
+            self.responses["/releases"] = [self.release(chip, 2), release]
+            manifest, sums, wheel = release["assets"]
+            manifest["size"] = sums["size"] = 65536
+            wheel["size"] = 128 * 1024**2
+            url = wheel["browser_download_url"]
+            for u in (
+                url,
+                url.replace("+", "%2B"),
+                url.replace("nightly/", "nightly%2F").replace("+", "%2b"),
+            ):
+                with patch.dict(wheel, browser_download_url=u):
+                    result = d.dispatch(self.api, run=True, chip=chip)
+                    self.assertEqual(result["run_id"], 10)
+            for asset, update in (
+                (manifest, dict(id=0)),
+                (manifest, dict(id=True)),
+                (manifest, dict(id=sums["id"])),
+                (manifest, dict(size=65537)),
+                (sums, dict(size=False)),
+                (wheel, dict(size=128 * 1024**2 + 1)),
+                (wheel, dict(name=wheel["name"].replace("0.1.0", "0.2.0"))),
+                (sums, dict(digest="sha256:" + "x" * 64)),
+                (sums, dict(digest="sha256:" + "c" * 63)),
+                (sums, dict(state="starter")),
+                (wheel, dict(browser_download_url=url.replace("github.com", "evil"))),
+                (wheel, dict(browser_download_url=url.replace(d.REPO, "other/repo"))),
+                (wheel, dict(browser_download_url=url.replace("-10/", "-2/"))),
+                (wheel, dict(browser_download_url=url + "?token=x")),
+                (wheel, dict(browser_download_url=url + "#fragment")),
+                (wheel, dict(browser_download_url=url.replace("+", "%252B"))),
+            ):
+                with (
+                    self.subTest(chip=chip, update=update),
+                    patch.dict(asset, update),
+                    self.assertRaisesRegex(d.CheckError, "original publish"),
+                ):
+                    d.dispatch(self.api, run=True, chip=chip)
+            with patch.dict(sums):
+                del sums["digest"]
+                with self.assertRaises(d.CheckError):
+                    d.dispatch(self.api, run=True, chip=chip)
+        self.assertEqual(self.posts(), [])
+
+    def test_public_release_must_resolve_to_one_run_and_commit(self):
+        for chip in ("A2", "A5"):
+            release = self.release(chip, 3)
+            self.responses["/releases"] = [release]
+            run = self.responses["/actions/runs/3"]
+            ref = self.responses["/git/ref/tags/" + release["tag_name"]]
+            for obj, update in (
+                (release, dict(body=release["body"] + "Run: other/repo\n")),
+                (release, dict(body=release["body"].replace(self.sha, "b" * 40))),
+                (release, dict(target_commitish="b" * 40)),
+                (release, dict(id=-1)),
+                (ref, dict(ref="refs/tags/other")),
+                (ref["object"], dict(type="tag")),
+                (ref["object"], dict(sha="b" * 40)),
+                (run, dict(run_attempt=0)),
+                (run, dict(id=4)),
+                (run, dict(event="pull_request")),
+                (run, dict(head_branch="test")),
+                (run, dict(repository={"full_name": "other/repo"})),
+            ):
+                with (
+                    self.subTest(chip=chip, update=update),
+                    patch.dict(obj, update),
+                    self.assertRaisesRegex(d.CheckError, "original publish"),
+                ):
+                    d.dispatch(self.api, run=True, chip=chip)
         self.assertEqual(self.posts(), [])
 
     def test_inflight_dispatch_or_late_cron(self):

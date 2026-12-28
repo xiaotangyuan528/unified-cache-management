@@ -57,6 +57,8 @@ concurrency:
 
 env:
   KVCLIENT_DISPATCH_API: '2'
+  # SHA-256 of the committed (LF) dispatch_nightly.py. Verified by the offline tests.
+  KVCLIENT_GUARD_SHA256: '514dc80ce2eb5b530310973c5764c14f936351bd62ec37d5759a01334601a2dd'
   NIGHTLY_CHIP: >-
     ${{ (github.event_name == 'schedule' &&
     (github.event.schedule == '47 17 * * *' && (vars.KVCLIENT_NIGHTLY_CHIP == 'A5' && 'A2' || 'A5') || vars.KVCLIENT_NIGHTLY_CHIP)) || inputs.chip || 'A2' }}
@@ -156,7 +158,7 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
           import datetime as dt
-          import json, os, re, subprocess
+          import base64, hashlib, json, os, re, subprocess
           from pathlib import Path
           from zoneinfo import ZoneInfo
 
@@ -314,7 +316,21 @@ jobs:
                   if event == "schedule" or daily_date:
                       require(not daily_date or daily_date == date, "Beijing business date changed before dispatch")
                       if prior:
-                          skip("Already published for this chip and date: " + prior[1])
+                          visible = api(root + "/releases?per_page=100", True)
+                          require(any(not r["draft"] and r["tag_name"] == prior[1] for r in visible),
+                                  "Nightly changed during preflight. Inspect the original publish job.")
+                          # Only the pinned helper at this workflow commit may decide duplicate coverage.
+                          revision = env["WORKFLOW_SHA"]
+                          require(revision == env["GITHUB_SHA"] and re.fullmatch("[0-9a-f]{40}", revision)
+                                  and env["GITHUB_REF"] == "refs/heads/develop"
+                                  and repo == "xiaotangyuan528/unified-cache-management", "Untrusted workflow")
+                          entry = api(f"{root}/contents/.github/kvclient/dispatch_nightly.py?ref={revision}")
+                          source = base64.b64decode(entry["content"])
+                          require(hashlib.sha256(source).hexdigest() == env["KVCLIENT_GUARD_SHA256"], "Nightly helper digest mismatch")
+                          guard = {"__name__": "nightly_guard"}
+                          exec(compile(source, "dispatch_nightly.py", "exec"), guard)
+                          status = guard["workflow_duplicate"](lambda path: api(root + path), visible, date, chip, run)
+                          skip("Nightly coverage: " + status)
                   output("occupied", str(json.loads(env["SLOTS"]).get(slot, 0)))
                   label, version = "nightly", None
               else:
@@ -936,7 +952,7 @@ jobs:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         shell: python3 -I {0}
         run: |
-          import hashlib, http.client, io, json, os, re, subprocess, urllib.parse, zipfile
+          import base64, hashlib, http.client, io, json, os, re, subprocess, urllib.parse, zipfile
 
           env = os.environ
           spec = json.loads(env["SPEC"])
@@ -993,10 +1009,12 @@ jobs:
           archive = api(artifact + "/zip", raw=True)
           require(digest(archive) == env["DIGEST"].removeprefix("sha256:"), "Artifact digest mismatch")
           wheel = f"uc_manager_kvclient_fake-{version}-cp312-cp312-linux_aarch64.whl"
-          names = [wheel, "wheel-result.json", "SHA256SUMS"]
+          limits = {wheel: 128 * 1024**2, "wheel-result.json": 65536, "SHA256SUMS": 65536}
           with zipfile.ZipFile(io.BytesIO(archive)) as z:
-              require(sorted(z.namelist()) == sorted(names), "Expected exactly three assets")
-              blobs = {name: z.read(name) for name in names}
+              require(sorted(z.namelist()) == sorted(limits), "Expected exactly three assets")
+              require(all(0 < z.getinfo(n).file_size <= limits[n] for n in limits), "Invalid ZIP asset size")
+              blobs = {n: z.read(n) for n in limits}
+          require(all(0 < len(blobs[n]) <= limits[n] for n in limits), "Invalid release asset size")
           row = json.loads(blobs["wheel-result.json"])
           h = digest(blobs[wheel])
           require(digest(blobs["wheel-result.json"]) == env["MANIFEST"] and
@@ -1022,9 +1040,20 @@ jobs:
           # Even if a newer manual release exists, recheck this run's own public assets.
           if tag not in public and env["ONCE_DAILY"] == "true":
               if any(t.startswith(f"kvclient-nightly/{stream}-{day}") for t in public):
-                  print("Another Nightly is already public for this chip and date")
+                  # Only the pinned helper at this workflow commit may decide duplicate coverage.
+                  revision = env["WORKFLOW_SHA"]
+                  require(revision == env["GITHUB_SHA"] and re.fullmatch("[0-9a-f]{40}", revision)
+                          and env["GITHUB_REF"] == "refs/heads/develop"
+                          and repo == "xiaotangyuan528/unified-cache-management", "Untrusted workflow")
+                  entry = api(f"{root}/contents/.github/kvclient/dispatch_nightly.py?ref={revision}")
+                  source = base64.b64decode(entry["content"])
+                  require(hashlib.sha256(source).hexdigest() == env["KVCLIENT_GUARD_SHA256"], "Nightly helper digest mismatch")
+                  guard = {"__name__": "nightly_guard"}
+                  exec(compile(source, "dispatch_nightly.py", "exec"), guard)
+                  status = guard["workflow_duplicate"](lambda path: api(root + path), visible, day, chip, run)
                   with open(env["GITHUB_OUTPUT"], "a") as output:
                       print("duplicate=true", file=output)
+                      print("coverage=" + status, file=output)
                   raise SystemExit(0)
           if releases:
               release, = releases
@@ -1061,36 +1090,37 @@ jobs:
 
           def inspect():
               current = api(path)
-              require(current["tag_name"] == tag and current["target_commitish"] == sha and
+              require(current["id"] == release["id"] and current["tag_name"] == tag and current["target_commitish"] == sha and
                       current["body"].replace("\r\n", "\n") == marker and current["prerelease"],
                       "Release changed")
               assets = api(path + "/assets?per_page=100", pages=True)
-              seen = set()
+              seen, ids = set(), set()
               for item in assets:
                   name = item["name"]
                   require(name in blobs and name not in seen and item["state"] == "uploaded" and
-                          item["size"] == len(blobs[name]) and item["digest"] == "sha256:" + digest(blobs[name]),
+                          type(item["id"]) is int and item["id"] > 0 and item["id"] not in ids and
+                          type(item["size"]) is int and item["size"] == len(blobs[name]) and
+                          item["digest"] == "sha256:" + digest(blobs[name]),
                           "Unexpected, incomplete or conflicting asset")
                   seen.add(name)
-              return current, set(names) - seen
+                  ids.add(item["id"])
+              return current, set(limits) - seen, assets
 
-          current, missing = inspect()
+          current, missing, assets = inspect()
           if current["draft"]:
-              for name in names:
+              require(not tag_exists(), "Tag conflict before draft upload")
+              for name in limits:
                   if name in missing:
                       upload(name)
-              current, missing = inspect()
+              current, missing, assets = inspect()
               require(current["draft"] and not missing and not tag_exists(), "Incomplete draft or tag conflict")
               api(path, "PATCH", dict(draft=False, prerelease=True, make_latest="false"))
-          current, missing = inspect()
-          require(not missing and not current["draft"] and api(root + "/git/ref/tags/" + tag)["object"]["sha"] == sha,
+          current, missing, assets = inspect()
+          ref = api(root + "/git/ref/tags/" + tag)
+          require(not missing and current["draft"] is False and ref["ref"] == "refs/tags/" + tag
+                  and ref["object"]["type"] == "commit" and ref["object"]["sha"] == sha,
                   "Published state does not match workflow SHA")
-          urls = {}
-          for asset in api(path + "/assets?per_page=100", pages=True):
-              key = asset["name"]
-              require(key in blobs and key not in urls, "Unexpected public asset")
-              urls[key] = [asset["browser_download_url"], digest(blobs[key])]
-          require(len(urls) == len(names), "Missing download URLs")
+          urls = {a["name"]: [a["browser_download_url"], digest(blobs[a["name"]])] for a in assets}
           with open(env["GITHUB_OUTPUT"], "a") as output:
               print("urls=" + json.dumps(urls, separators=(",", ":")), file=output)
           print(current["html_url"])
@@ -1101,7 +1131,7 @@ jobs:
           URLS: ${{ steps.publish.outputs.urls }}
           TAG: ${{ fromJSON(needs.build.outputs.spec).tag }}
         run: |
-          import hashlib, json, os, subprocess, urllib.parse
+          import hashlib, json, os, subprocess, time, urllib.parse
           env = os.environ
           assets = json.loads(env["URLS"])
           if len(assets) != 3:
@@ -1110,13 +1140,22 @@ jobs:
               parts = urllib.parse.urlsplit(url)
               path = f"/{env['GITHUB_REPOSITORY']}/releases/download/{env['TAG']}/{name}"
               if (parts.scheme != "https" or parts.netloc != "github.com" or parts.query or parts.fragment
-                      or urllib.parse.unquote(parts.path) != path):
+                      or any(c.isspace() for c in url) or urllib.parse.unquote(parts.path) != path):
                   raise SystemExit("Unexpected GitHub asset URL")
               # Use the API-provided URL as-is. Slash and plus are part of the identity.
-              data = subprocess.check_output([
-                  "curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
-                  "--max-time", "90", "--retry", "3", "--retry-all-errors", "--retry-max-time", "120",
-                  url], env={"PATH": env["PATH"]})
+              # Each retry must have a fresh stdout pipe. Discard all bytes from failed transfers.
+              deadline = time.monotonic() + 120
+              for attempt in range(4):
+                  try:
+                      data = subprocess.check_output([
+                          "curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                          "--max-time", "90", url], env={"PATH": env["PATH"]})
+                      break
+                  except subprocess.CalledProcessError:
+                      delay = 2 ** attempt
+                      if attempt == 3 or time.monotonic() + delay >= deadline:
+                          raise SystemExit("Anonymous download failed: " + name) from None
+                      time.sleep(delay)
               if hashlib.sha256(data).hexdigest() != expected:
                   raise SystemExit("Anonymous download differs: " + name)
               print("PUBLIC_READBACK_OK", name, expected)

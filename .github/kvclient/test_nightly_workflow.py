@@ -1,5 +1,6 @@
 """Exercise the actual workflow's planning, numbering and publish checks offline."""
 
+import base64
 import hashlib
 import io
 import json
@@ -14,13 +15,19 @@ from unittest.mock import patch
 
 import yaml
 
+from test_dispatch_nightly import d, public_fixture
+
 FILE = ".github/workflows/kvclient-wheel.yml"
 SOURCE = (Path(__file__).resolve().parents[2] / FILE).read_text(encoding="utf8")
 WORKFLOW = yaml.load(SOURCE, Loader=yaml.BaseLoader)
 JOBS = WORKFLOW["jobs"]
+HELPER = (
+    Path(__file__).with_name("dispatch_nightly.py").read_text(encoding="utf8").encode()
+)
 REPO = "xiaotangyuan528/unified-cache-management"
 UPSTREAM = "ModelEngine-Group/unified-cache-management"
 SHA, SDK = "a" * 40, "b" * 40
+HELPER_KEY = f"contents/.github/kvclient/dispatch_nightly.py?ref={SHA}"
 DAY = "20261228"
 A2 = f"kvclient-nightly/develop-{DAY}"
 A5 = f"kvclient-nightly/a5-develop-{DAY}"
@@ -59,6 +66,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.run = dict(created_at="2026-12-27T17:47:00Z")
         self.rows = {
+            HELPER_KEY: {"content": base64.b64encode(HELPER).decode()},
             "actions/runs/42": self.run,
             "actions/artifacts?per_page=100": [{"artifacts": []}],
             "tags?per_page=100": [[]],
@@ -68,12 +76,15 @@ class WorkflowTests(unittest.TestCase):
         self.schedule("A5", "47 17 * * *", "A2")
 
     def schedule(self, primary, cron, chip):
+        self.data.pop("inputs", None)
+        self.env["GITHUB_EVENT_NAME"] = "schedule"
         self.data["schedule"] = cron
         self.env.update(PRIMARY_CHIP=primary, NIGHTLY_CHIP=chip)
         self.run["display_title"] = f"KV Client {chip} FAKE / schedule / develop"
 
     def dispatch(self, chip, day=DAY, target="nightly"):
         self.data.pop("schedule", None)
+        self.env["ONCE_DAILY"] = "true" if day else "false"
         self.data["inputs"] = dict(target=target, chip=chip, daily_date=day)
         self.env.update(GITHUB_EVENT_NAME="workflow_dispatch", NIGHTLY_CHIP=chip)
         self.run["display_title"] = f"KV Client {chip} FAKE / {target} / develop"
@@ -97,16 +108,23 @@ class WorkflowTests(unittest.TestCase):
                 "http.client.HTTPSConnection",
                 side_effect=AssertionError("Unexpected upload"),
             ),
-            redirect_stdout(io.StringIO()),
+            redirect_stdout(io.StringIO()) as logs,
         ):
             try:
                 exec(compile(body, f"{FILE}:{job}", "exec"), {})
             except SystemExit as exc:
                 if exc.code != 0:
                     raise
+        self.log = logs.getvalue()
         return dict(
             line.split("=", 1) for line in Path("outputs").read_text().splitlines()
         )
+
+    def public(self, chip, n):
+        release, owner, ref = public_fixture(chip, n, DAY, SHA)
+        self.rows[f"actions/runs/{n}"] = owner
+        self.rows["git/ref/tags/" + release["tag_name"]] = ref
+        return release
 
     def inventory(self, releases, tags=()):
         self.rows["releases?per_page=100"] = [releases]
@@ -143,6 +161,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn(expression, lock["group"])
         self.assertIn(expression.removesuffix(" 'A2'"), WORKFLOW["run-name"])
         self.assertIn("cron-disabled", WORKFLOW["run-name"])
+        self.assertEqual(WORKFLOW["env"]["KVCLIENT_GUARD_SHA256"], digest(HELPER))
+        self.assertEqual(WORKFLOW["env"]["KVCLIENT_BASE_VERSION"], d.BASE_VERSION)
+        self.assertEqual(d.BASE_VERSION, "0.1.0")
         for name in ("inventory", "plan"):
             self.assertIn(
                 "vars.KVCLIENT_NIGHTLY_TRIGGER != 'external'", JOBS[name]["if"]
@@ -195,9 +216,7 @@ class WorkflowTests(unittest.TestCase):
             self.dispatch(chip)
             self.inventory([dict(tag_name=other + "-20", draft=False)])
             self.assertEqual(self.build(self.step("plan"))["tag"], tag)
-            self.inventory(
-                [dict(tag_name=tag + x, draft=False) for x in ("-10", "-2", "")]
-            )
+            self.inventory([self.public(chip, n) for n in (10, 2, 1)])
             self.assertEqual(self.step("plan"), {"build": "false"})
             self.dispatch(chip, "")
             self.assertEqual(self.build(self.step("plan"))["tag"], tag + "-11")
@@ -207,6 +226,62 @@ class WorkflowTests(unittest.TestCase):
             self.dispatch(chip, "20261228", target="preview")
             with self.assertRaisesRegex(SystemExit, "daily_date"):
                 self.step("plan")
+
+    def test_highest_public_run_gates_each_cron_and_dated_dispatch(self):
+        for chip, other in (("A5", "A2"), ("A2", "A5")):
+            latest = self.public(chip, 10)
+            self.inventory([self.public(chip, 2), latest])
+            run = self.rows["actions/runs/10"]
+            for mode in ("primary", "other", "dated"):
+                if mode == "dated":
+                    self.dispatch(chip)
+                elif mode == "primary":
+                    self.schedule(chip, "0 18 * * *", chip)
+                else:
+                    self.schedule(other, "47 17 * * *", chip)
+                with self.subTest(chip=chip, mode=mode):
+                    self.assertEqual(self.step("plan"), {"build": "false"})
+                    self.assertIn("already_published", self.log)
+                    with patch.dict(run, status="in_progress", conclusion=None):
+                        self.assertEqual(self.step("plan"), {"build": "false"})
+                        self.assertIn("in_progress", self.log)
+                    with patch.dict(run, conclusion="failure"):
+                        with self.assertRaisesRegex(SystemExit, "original publish"):
+                            self.step("plan")
+                    with patch.dict(latest["assets"][0], digest="bad"):
+                        with self.assertRaisesRegex(SystemExit, "original publish"):
+                            self.step("plan")
+            with patch.dict(run, conclusion="failure"):
+                self.dispatch(other)
+                self.assertEqual(self.build(self.step("plan"))["sequence"], 1)
+                self.dispatch(chip, "")
+                self.assertEqual(self.build(self.step("plan"))["sequence"], 11)
+
+    def test_business_day_belongs_to_run_creation(self):
+        for chip in ("A2", "A5"):
+            self.dispatch(chip, "20261227")
+            self.run["created_at"] = "2026-12-27T15:59:59Z"
+            first = self.step("plan")
+            self.assertEqual(self.build(first, "2")["business_date"], "20261227")
+            self.run["created_at"] = "2026-12-27T16:00:00Z"
+            with self.assertRaisesRegex(SystemExit, "business date"):
+                self.step("plan")
+            self.dispatch(chip)
+            self.assertEqual(self.build(self.step("plan"))["business_date"], DAY)
+
+    def test_duplicate_check_requires_the_reviewed_helper(self):
+        self.inventory([self.public("A2", 2)])
+        bad = base64.b64encode(b"raise AssertionError('untrusted')").decode()
+        with (
+            patch.dict(self.rows[HELPER_KEY], content=bad),
+            self.assertRaisesRegex(SystemExit, "helper digest"),
+        ):
+            self.step("plan")
+        with self.assertRaisesRegex(SystemExit, "Untrusted workflow"):
+            self.step("plan", WORKFLOW_SHA=SDK)
+        self.rows["releases?per_page=100"] = [[]]
+        with self.assertRaisesRegex(SystemExit, "changed during preflight"):
+            self.step("plan")
 
     def test_failure_isolation_and_exhaustion(self):
         for suffix in ("-1", "-01", "-1000", "-bad"):
@@ -271,7 +346,9 @@ class WorkflowTests(unittest.TestCase):
         self.data["pull_request"]["draft"] = True
         self.assertEqual(self.step("plan"), {"build": "false"})
 
-    def test_publish_retry_rechecks_own_assets_after_newer_manual_build(self):
+    def publish_fixture(self, chip="A2"):
+        self.schedule(chip, "0 18 * * *", chip)
+        self.inventory([])
         spec = self.build(self.step("plan"))
         wheel = (
             f"uc_manager_kvclient_fake-{spec['version']}-cp312-cp312-linux_aarch64.whl"
@@ -292,7 +369,7 @@ class WorkflowTests(unittest.TestCase):
         args = dict(
             GITHUB_RUN_ATTEMPT="2",
             SPEC=json.dumps(spec),
-            REQUESTED_CHIP="A2",
+            REQUESTED_CHIP=chip,
             ARTIFACT="43",
             DIGEST=digest(archive.getvalue()),
             MANIFEST=digest(manifest),
@@ -301,65 +378,189 @@ class WorkflowTests(unittest.TestCase):
             workflow_run=dict(id=42, head_sha=SHA), expired=False
         )
         self.rows["actions/artifacts/43/zip"] = archive.getvalue()
-        later = dict(tag_name=A2 + "-2", draft=False)
-        self.rows["releases?per_page=100"] = [[later]]
-        self.assertEqual(self.step("publish", **args), {"duplicate": "true"})
-        with self.assertRaisesRegex(SystemExit, "Target mismatch"):
-            self.step("publish", **args, NIGHTLY_CHIP="A5")
-        with self.assertRaisesRegex(SystemExit, "not enabled"):
-            self.step("publish", **args, ENABLED="false")
+        note = (
+            "A5 functional target: generic ascend, UCM PIN on, KV Client PIN off. "
+            "Build/load checks used CANN 9.1.0 / 910B.\n"
+            if chip == "A5"
+            else ""
+        )
         body = (
             f"Source: https://github.com/{UPSTREAM}/commit/{SDK}\n"
             f"Workflow: {SHA}\nRun: https://github.com/{REPO}/actions/runs/42\n"
+            f"{note}"
             "ARM64 installation & loading passed. Device validation not performed.\n"
             f"Artifact: 43\nManifest SHA256: {digest(manifest)}\nWheel SHA256: {h}"
         )
+        tag = spec["tag"]
         own = dict(
             id=44,
-            tag_name=A2,
+            tag_name=tag,
             draft=False,
             body=body,
             prerelease=True,
             target_commitish=SHA,
             html_url="release",
         )
-        self.rows["releases?per_page=100"] = [[later, own]]
+        self.rows["releases?per_page=100"] = [[own]]
         self.rows["releases/44"] = own
-        self.rows["git/ref/tags/" + A2] = dict(object=dict(sha=SHA))
+        self.rows["git/ref/tags/" + tag] = dict(
+            ref="refs/tags/" + tag, object=dict(sha=SHA, type="commit")
+        )
         self.rows["releases/44/assets?per_page=100"] = [
             [
                 dict(
+                    id=i,
                     name=name,
                     state="uploaded",
                     size=len(blob),
                     digest="sha256:" + digest(blob),
-                    browser_download_url=f"https://github.com/{REPO}/releases/download/{A2}/"
+                    browser_download_url=f"https://github.com/{REPO}/releases/download/{tag}/"
                     + name.replace("+", "%2B"),
                 )
-                for name, blob in blobs.items()
+                for i, (name, blob) in enumerate(blobs.items(), 1)
             ]
         ]
-        urls = self.step("publish", **args)["urls"]
-        self.assertEqual(set(json.loads(urls)), set(blobs))
+        return args, own, blobs
+
+    def test_publish_rechecks_newest_public_owner_without_writing(self):
+        for chip in ("A2", "A5"):
+            args, own, _ = self.publish_fixture(chip)
+            latest = self.public(chip, 10)
+            self.rows["releases?per_page=100"] = [[latest, self.public(chip, 2)]]
+            run = self.rows["actions/runs/10"]
+
+            def check():
+                return self.step("publish", **args)
+
+            self.assertEqual(
+                check(), {"duplicate": "true", "coverage": "already_published"}
+            )
+            with patch.dict(run, status="queued", conclusion=None):
+                self.assertEqual(check()["coverage"], "in_progress")
+            for obj, change in (
+                (run, dict(conclusion="failure")),
+                (latest["assets"][0], dict(size=65537)),
+                (latest["assets"][1], dict(id=1)),
+                (latest, dict(tag_name=own["tag_name"] + "-bad")),
+                (self.rows[HELPER_KEY], dict(content="AA==")),
+            ):
+                with patch.dict(obj, change), self.assertRaises(SystemExit):
+                    check()
+            with self.assertRaisesRegex(SystemExit, "Untrusted workflow"):
+                self.step("publish", GITHUB_REF="refs/heads/other", **args)
+            with patch.dict(self.rows):
+                self.rows["releases?per_page=100"] = [[self.public(chip, 42)]]
+                with self.assertRaisesRegex(SystemExit, "ambiguous"):
+                    check()
+
+    def test_publish_retry_rechecks_own_assets_after_newer_manual_build(self):
+        for chip in ("A2", "A5"):
+            args, own, blobs = self.publish_fixture(chip)
+            self.rows["releases?per_page=100"] = [[self.public(chip, 2), own]]
+            with self.assertRaisesRegex(SystemExit, "Target mismatch"):
+                other = "A2" if chip == "A5" else "A5"
+                self.step("publish", **args, NIGHTLY_CHIP=other)
+            with self.assertRaisesRegex(SystemExit, "not enabled"):
+                self.step("publish", **args, ENABLED="false")
+            with patch.dict(own, body="edited"), self.assertRaisesRegex(
+                SystemExit, "identity conflict"
+            ):
+                self.step("publish", **args)
+            urls = self.step("publish", **args)["urls"]
+            self.assertEqual(set(json.loads(urls)), set(blobs))
+            with patch.object(self, "gh", side_effect=self.reader(blobs)) as calls:
+                self.step("publish", 1, URLS=urls, TAG=own["tag_name"], PATH="offline")
+                self.assertEqual(calls.call_count, 3)
+
+    def test_draft_tag_conflict_prevents_upload_and_publication(self):
+        args, own, _ = self.publish_fixture()
+        own["draft"] = True
+        ref = "git/matching-refs/tags/" + own["tag_name"]
+        self.rows[ref] = [self.rows["git/ref/tags/" + own["tag_name"]]]
+        assets = self.rows["releases/44/assets?per_page=100"][0]
+        missing = assets.pop()
+        # Any attempted HTTP upload or non-GET gh request fails the test.
+        with self.assertRaisesRegex(SystemExit, "before draft upload"):
+            self.step("publish", **args)
+        assets.append(missing)
+        get = self.gh
+        seen = []
+
+        def collide(cmd, **kwargs):
+            if any(a.endswith(ref) for a in cmd):
+                seen.append(ref)
+                if len(seen) == 1:
+                    return b"[]"
+            return get(cmd, **kwargs)
+
         with (
-            patch.dict(own, body="edited"),
-            self.assertRaisesRegex(SystemExit, "identity conflict"),
+            patch.object(self, "gh", side_effect=collide),
+            self.assertRaisesRegex(SystemExit, "Incomplete draft or tag conflict"),
         ):
             self.step("publish", **args)
+        self.assertEqual(len(seen), 2)
 
+    def test_publish_rejects_oversize_before_any_release_write(self):
+        args, _, blobs = self.publish_fixture()
+        self.rows["releases?per_page=100"] = [[]]
+        for name, blob in blobs.items():
+            limit = 128 * 1024**2 if name.endswith(".whl") else 65536
+            oversized = type("Oversized", (bytes,), {"__len__": lambda _: limit + 1})
+            with (
+                self.subTest(asset=name),
+                patch.dict(blobs, {name: oversized(blob)}),
+                patch.object(zipfile.ZipFile, "read", side_effect=blobs.__getitem__),
+                self.assertRaisesRegex(SystemExit, "asset size"),
+            ):
+                self.step("publish", **args)
+
+    def reader(self, blobs):
         def read(cmd, env):
             self.assertEqual(env, {"PATH": "offline"})
             self.assertEqual(cmd[0], "curl")
+            self.assertNotIn("--retry", cmd)
+            for flag in ("--proto", "--proto-redir"):
+                self.assertEqual(cmd[cmd.index(flag) + 1], "=https")
             return blobs[cmd[-1].split("/")[-1].replace("%2B", "+")]
 
-        with patch.object(self, "gh", side_effect=read) as downloads:
-            self.step("publish", 1, URLS=urls, TAG=A2, PATH="offline")
-            self.assertEqual(downloads.call_count, 3)
-            with (
-                patch.dict(blobs, {wheel: b"corrupt"}),
-                self.assertRaisesRegex(SystemExit, "differs"),
-            ):
-                self.step("publish", 1, URLS=urls, TAG=A2, PATH="offline")
+        return read
+
+    def test_readback_retries_discard_partial_bytes(self):
+        args, own, blobs = self.publish_fixture("A5")
+        urls = self.step("publish", **args)["urls"]
+        params = dict(URLS=urls, TAG=own["tag_name"], PATH="offline")
+        read = self.reader(blobs)
+        failed = subprocess.CalledProcessError(18, "curl", output=b"partial")
+        tried = []
+
+        def interrupt(cmd, env):
+            tried.append(cmd[-1])
+            if len(tried) == 1:
+                raise failed
+            return read(cmd, env)
+
+        with (
+            patch("time.sleep") as sleep,
+            patch.object(self, "gh", side_effect=interrupt),
+        ):
+            self.step("publish", 1, **params)
+            self.assertEqual(len(tried), 4)
+            self.assertEqual(tried[0], tried[1])
+            self.assertIn("%2B", tried[0])
+            sleep.assert_called_once_with(1)
+        with (
+            patch("time.sleep"),
+            patch.object(self, "gh", side_effect=failed) as get,
+            self.assertRaisesRegex(SystemExit, "Anonymous download failed"),
+        ):
+            self.step("publish", 1, **params)
+        self.assertEqual(get.call_count, 4)
+        with (
+            patch.dict(blobs, {"SHA256SUMS": b"corrupt"}),
+            patch.object(self, "gh", side_effect=read),
+            self.assertRaisesRegex(SystemExit, "differs"),
+        ):
+            self.step("publish", 1, **params)
 
 
 if __name__ == "__main__":
