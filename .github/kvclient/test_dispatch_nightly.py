@@ -70,13 +70,104 @@ class DispatchTests(unittest.TestCase):
     def posts(self):
         return [c for c in self.calls if c[0] == "POST"]
 
+    def owner(self, rid=65, chip="A5", event="workflow_dispatch"):
+        target = "nightly" if event == "workflow_dispatch" else "schedule"
+        return dict(
+            id=rid,
+            path=d.FILE,
+            head_branch=d.REF,
+            head_sha=self.sha,
+            event=event,
+            display_title=f"KV Client {chip} FAKE / {target} / develop",
+            status="completed",
+            conclusion="success",
+            created_at="2026-12-23T18:03:00Z",
+            head_repository={"full_name": d.REPO},
+            repository={"full_name": d.REPO},
+        )
+
+    def release(self, chip, n):
+        stem = "a5-develop" if chip == "A5" else "develop"
+        suffix = ".a5" if chip == "A5" else ""
+        version = f"0.1.0.dev20261224{n:03d}+develop{suffix}"
+        names = (
+            "wheel-result.json",
+            "SHA256SUMS",
+            f"uc_manager_kvclient_fake-{version}-cp312-cp312-linux_aarch64.whl",
+        )
+        return dict(
+            tag_name=f"kvclient-nightly/{stem}-20261224" + (f"-{n}" if n > 1 else ""),
+            draft=False,
+            prerelease=True,
+            target_commitish=self.sha,
+            body=f"Source: test\r\nRun: {d.WEB}/actions/runs/{n}\r\n",
+            assets=[dict(name=name, state="uploaded", size=8) for name in names],
+        )
+
     def test_root_get_and_default_are_read_only(self):
         result = d.dispatch(self.api)
         self.assertEqual(result["status"], "ready")
         self.assertEqual(self.calls[0], ("GET", "", None))
         self.assertEqual(result["github_cron_chip"], "A5")
+        self.assertEqual(result["github_cron_other_chip"], "A2")
+        self.assertEqual(result["chip"], "A5")
         self.assertTrue(result["github_cron_fallback"])
         self.assertIn("2026-12-23T16%3A00%3A00Z", self.calls[-1][1])
+        self.assertIn("2026-12-24T15%3A59%3A59Z", self.calls[-1][1])
+        self.assertEqual(self.posts(), [])
+
+    def test_cli_and_default_compatibility(self):
+        with patch.object(d, "credential", return_value="offline-test"):
+            for args, chip in (
+                ([], "A5"),
+                (["--chip", "A2"], "A2"),
+                (["--chip", "A5"], "A5"),
+            ):
+                self.calls.clear()
+                with (
+                    patch.object(sys, "argv", ["dispatch", "--run", *args]),
+                    patch("sys.stdout", new_callable=io.StringIO) as out,
+                ):
+                    self.assertEqual(d.main(), 0)
+                    self.assertEqual(json.loads(out.getvalue())["chip"], chip)
+                (post,) = self.posts()
+                self.assertEqual(
+                    json.loads(post[2]),
+                    {
+                        "ref": "develop",
+                        "inputs": {
+                            "target": "nightly",
+                            "chip": chip,
+                            "daily_date": "20261224",
+                        },
+                    },
+                )
+        self.calls.clear()
+        with self.assertRaises(d.CheckError):
+            d.dispatch(self.api, run=True, chip="both")
+        self.assertEqual(self.calls, [])
+
+    def test_legacy_workflow_rejects_a2_before_post(self):
+        content = self.responses["/contents/" + d.FILE]
+        source = base64.b64decode(content["content"])
+        marker = b"KVCLIENT_DISPATCH_API: '2'"
+        self.assertIn(marker, source)
+        for data, legacy in (
+            (source.replace(marker, b""), True),
+            (source.replace(marker, b"# " + marker), True),
+            (source.replace(marker, b"KVCLIENT_DISPATCH_API: '1'"), True),
+            (source + b"\n  " + marker, False),
+            (source.replace(b"daily_date:", b"# daily_date:"), False),
+            (source.replace(b"vars.KVCLIENT_NIGHTLY_TRIGGER", b"disabled"), False),
+        ):
+            content["content"] = base64.b64encode(data).decode()
+            with self.assertRaises(d.CheckError):
+                d.dispatch(self.api, run=True, chip="A2")
+            if legacy:
+                self.assertEqual(d.dispatch(self.api)["status"], "ready")
+            else:
+                with self.assertRaises(d.CheckError):
+                    d.dispatch(self.api, run=True)
         self.assertEqual(self.posts(), [])
 
     def test_scope_and_redirects(self):
@@ -116,49 +207,101 @@ class DispatchTests(unittest.TestCase):
         )
 
     def test_existing_release_and_partial_release(self):
-        assets = [
-            {"name": n, "state": "uploaded", "size": 8}
-            for n in (
-                "wheel-result.json",
-                "SHA256SUMS",
-                "uc_manager_kvclient_fake-0.1.0.dev20261224002+develop.a5-cp312-cp312-linux_aarch64.whl",
-            )
-        ]
-        self.responses["/releases"] = [
-            {
-                "tag_name": "kvclient-nightly/a5-develop-20261224-2",
-                "draft": False,
-                "prerelease": True,
-                "body": f"Source: test\r\nRun: {d.WEB}/actions/runs/65\r\n",
-                "assets": assets,
-            }
-        ]
+        release = self.release("A5", 2)
+        self.responses["/releases"] = [release]
+        self.responses["/actions/runs/2"] = self.owner(2)
         result = d.dispatch(self.api, run=True)
-        self.assertEqual(
-            (result["status"], result["run_id"]), ("already_published", 65)
-        )
-        assets.pop()
+        self.assertEqual((result["status"], result["run_id"]), ("already_published", 2))
+        release["assets"].pop()
         with self.assertRaises(d.CheckError):
             d.dispatch(self.api, run=True)
         self.assertEqual(self.posts(), [])
 
     def test_inflight_dispatch_or_late_cron(self):
-        for event, target in (
-            ("workflow_dispatch", "nightly"),
-            ("schedule", "schedule"),
-        ):
-            self.responses[d.WORKFLOW + "/runs"]["workflow_runs"] = [
-                {
-                    "status": "queued",
-                    "head_branch": "develop",
-                    "event": event,
-                    "id": 71,
-                    "display_title": f"KV Client A5 FAKE / {target} / develop",
-                }
-            ]
-            result = d.dispatch(self.api, run=True)
-            self.assertEqual((result["status"], result["run_id"]), ("in_progress", 71))
+        for chip in ("A2", "A5"):
+            for event in ("workflow_dispatch", "schedule"):
+                row = self.owner(71, chip, event)
+                self.responses[d.WORKFLOW + "/runs"]["workflow_runs"] = [row]
+                for status in d.IN_FLIGHT:
+                    row.update(status=status, conclusion=None)
+                    result = d.dispatch(self.api, run=True, chip=chip)
+                    self.assertEqual(
+                        (result["status"], result["run_id"]), ("in_progress", 71)
+                    )
         self.assertEqual(self.posts(), [])
+
+    def test_inflight_other_chip_and_disabled_cron_do_not_suppress(self):
+        other = dict(self.owner(42, "A5"), status="in_progress")
+        off = dict(
+            self.owner(43, "A2", "schedule"),
+            status="queued",
+            display_title="KV Client A2 FAKE / cron-disabled / develop",
+        )
+        self.responses[d.WORKFLOW + "/runs"]["workflow_runs"] = [other, off]
+        self.responses["/actions/variables/KVCLIENT_NIGHTLY_TRIGGER"] = {
+            "value": "external"
+        }
+        result = d.dispatch(self.api, run=True, chip="A2")
+        self.assertFalse(result["github_cron_fallback"])
+        self.assertIsNone(result["github_cron_other_chip"])
+        self.assertEqual(result["status"], "dispatched")
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_latest_across_pages_and_chip_specific_failures(self):
+        for chip, other in (("A2", "A5"), ("A5", "A2")):
+            first = [self.release(chip, 2)] + [self.release(other, 999)] * 99
+            latest = self.release(chip, 10)
+            second = [dict(self.release(chip, 11), draft=True), latest]
+            run = self.owner(10, chip, "schedule")
+
+            def api(path, *args, **kwargs):
+                if path.startswith("/releases?"):
+                    return first if path.endswith("page=1") else second
+                if path == "/actions/runs/10":
+                    return run
+                return self.api(path, *args, **kwargs)
+
+            result = d.dispatch(api, run=True, chip=chip)
+            self.assertEqual(
+                (result["tag"], result["run_id"]), (latest["tag_name"], 10)
+            )
+            with patch.dict(run, status="in_progress"):
+                self.assertEqual(
+                    d.dispatch(api, run=True, chip=chip)["status"], "in_progress"
+                )
+            for invalid in (
+                dict(conclusion="failure"),
+                dict(conclusion="cancelled"),
+                dict(path="elsewhere"),
+                dict(display_title=self.owner(10, other, "schedule")["display_title"]),
+                dict(created_at="2026-12-24T16:00:00Z"),
+                dict(head_sha="f" * 40),
+                dict(head_repository={"full_name": "other/repo"}),
+            ):
+                with patch.dict(run, invalid), self.assertRaises(d.CheckError):
+                    d.dispatch(api, run=True, chip=chip)
+            for invalid in (
+                dict(body=latest["body"] * 2),
+                dict(assets=self.release(other, 10)["assets"]),
+                dict(assets=latest["assets"][:2]),
+                dict(tag_name=latest["tag_name"] + "00"),
+                dict(tag_name=first[0]["tag_name"]),
+            ):
+                with patch.dict(latest, invalid), self.assertRaises(d.CheckError):
+                    d.dispatch(api, run=True, chip=chip)
+        self.assertEqual(self.posts(), [])
+
+    def test_pagination_ceiling_is_fail_closed(self):
+        for count in (1000, 2499, 2500):
+            pages = iter(
+                [list(range(100))] * (count // 100) + [list(range(count % 100))]
+            )
+            rows = d.pages(lambda _: next(pages), "/releases")
+            if count < 2500:
+                self.assertEqual(len(list(rows)), count)
+            else:
+                with self.assertRaises(d.CheckError):
+                    list(rows)
 
     def test_refuse_unexpected_state(self):
         for path, key, value in (
@@ -166,6 +309,7 @@ class DispatchTests(unittest.TestCase):
             ("", "fork", False),
             (d.WORKFLOW, "state", "disabled_manually"),
             ("/actions/variables/KVCLIENT_NIGHTLY_PUBLISH", "value", "false"),
+            ("/actions/variables/KVCLIENT_NIGHTLY_CHIP", "value", "both"),
             ("/contents/" + d.FILE, "content", ""),
             (d.WORKFLOW + "/runs", "total_count", 1),
         ):
