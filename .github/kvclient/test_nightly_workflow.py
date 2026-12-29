@@ -560,6 +560,80 @@ class WorkflowTests(unittest.TestCase):
                     self.step("publish", **args)
         self.assertFalse(self.writes)
 
+    def test_legacy_cutover_and_late_publication(self):
+        args = self.publish_fixture()
+        for prefix in (A2, A5 + "-2"):
+            with patch.dict(
+                self.rows,
+                {"releases?per_page=100": [[dict(draft=False, tag_name=prefix)]]},
+            ):
+                with self.assertRaisesRegex(SystemExit, "Legacy Nightly"):
+                    self.step("publish", **args)
+        self.assertEqual(self.writes, [])
+        original = self.gh
+
+        def raced_query(args, **kwargs):
+            if any(p.endswith("/releases?per_page=100") for p in args):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    self.rows["releases?per_page=100"][0].append(
+                        dict(tag_name=late, draft=False)
+                    )
+            return original(args, **kwargs)
+
+        for late, reason in [
+            (A5, "Legacy Nightly"),
+            (self.tag + "-2", "Another Nightly"),
+        ]:
+            calls = 0
+            with (
+                patch.object(self, "gh", raced_query),
+                self.assertRaisesRegex(SystemExit, reason),
+            ):
+                self.step("publish", **args)
+            self.assertIs(self.release["draft"], True)
+            self.assertFalse(any(method == "PATCH" for method, path in self.writes))
+            self.rows["releases?per_page=100"][0].pop()
+
+    def test_superseded_upload_cannot_become_a_successful_skip(self):
+        args = self.publish_fixture()
+        newer = dict(tag_name=self.tag + "-2", draft=False)
+        visible = self.rows["releases?per_page=100"][0]
+        for count in (0, 4, 10):
+            self.break_at = count
+            with self.assertRaises(TimeoutError):
+                self.step("publish", **args)
+            self.assertEqual(len(self.assets), count)
+            visible.append(newer)
+            writes = self.writes.copy()
+            for automatic in ("true", "false"):
+                with self.assertRaisesRegex(SystemExit, "Another Nightly"):
+                    self.step(
+                        "publish", **args, GITHUB_RUN_ATTEMPT="2", ONCE_DAILY=automatic
+                    )
+                self.assertEqual(self.writes, writes)
+                self.assertTrue(self.release["draft"])
+            visible.pop()
+        # A retry of an already public run must still verify its own exact URLs.
+        self.break_at = None
+        self.step("publish", **args)
+        visible.append(newer)
+        same = self.step("publish", **args, GITHUB_RUN_ATTEMPT="3")
+        self.assertEqual(len(json.loads(same["urls"])), 11)
+        self.assertNotIn("duplicate", same)
+        self.assertNotIn("if", JOBS["publish"]["steps"][-1])
+
+    def test_manual_next_number_can_follow_the_previous_public_batch(self):
+        self.dispatch("A2", "")
+        self.env["SLOTS"] = json.dumps({DAY: 1})
+        args = self.publish_fixture()
+        self.assertTrue(self.tag.endswith("-2"))
+        self.rows["releases?per_page=100"][0].append(
+            dict(tag_name=self.tag[:-2], draft=False)
+        )
+        self.assertEqual(len(json.loads(self.step("publish", **args)["urls"])), 11)
+
     def test_partial_upload_retry_and_recovery(self):
         args = self.publish_fixture()
         self.break_at = 4

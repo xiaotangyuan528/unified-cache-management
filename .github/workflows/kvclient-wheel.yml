@@ -591,7 +591,7 @@ jobs:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         shell: python3 -I {0}
         run: |
-          import base64, hashlib, http.client, io, json, os, re, subprocess, urllib.parse, zipfile
+          import hashlib, http.client, io, json, os, re, subprocess, urllib.parse, zipfile
 
           env = os.environ
           targets = json.loads(env["MATRIX"])["include"]
@@ -694,28 +694,24 @@ jobs:
               refs = api(root + "/git/matching-refs/tags/" + tag)
               return any(r["ref"] == "refs/tags/" + tag for r in refs)
 
-          visible = api(root + "/releases?per_page=100", pages=True)
-          releases = [r for r in visible if r["tag_name"] == tag]
-          public = {r["tag_name"] for r in visible if not r["draft"]}
-          # A publish-only retry can reuse an old plan. Do not publish a second automatic tag.
-          # Even if a newer manual release exists, recheck this run's own public assets.
-          if tag not in public and env["ONCE_DAILY"] == "true":
-              if any(t.startswith(f"kvclient-nightly/daily-develop-{day}") for t in public):
-                  # Only the pinned helper at this workflow commit may decide duplicate coverage.
-                  revision = env["WORKFLOW_SHA"]
-                  require(revision == env["GITHUB_SHA"] and re.fullmatch("[0-9a-f]{40}", revision)
-                          and env["GITHUB_REF"] == "refs/heads/develop"
-                          and repo == "xiaotangyuan528/unified-cache-management", "Untrusted workflow")
-                  entry = api(f"{root}/contents/.github/kvclient/dispatch_nightly.py?ref={revision}")
-                  source = base64.b64decode(entry["content"])
-                  require(hashlib.sha256(source).hexdigest() == env["KVCLIENT_GUARD_SHA256"], "Nightly helper digest mismatch")
-                  guard = {"__name__": "nightly_guard"}
-                  exec(compile(source, "dispatch_nightly.py", "exec"), guard)
-                  status = guard["workflow_duplicate"](lambda path: api(root + path), visible, day, "A2", run)
-                  with open(env["GITHUB_OUTPUT"], "a") as output:
-                      print("duplicate=true", file=output)
-                      print("coverage=" + status, file=output)
-                  raise SystemExit(0)
+          def public_inventory(*, before_publish=False):
+              rows = api(root + "/releases?per_page=100", pages=True)
+              public = {r["tag_name"] for r in rows if not r["draft"]}
+              legacy = (f"kvclient-nightly/develop-{day}", f"kvclient-nightly/a5-develop-{day}")
+              require(not any(t.startswith(legacy) for t in public),
+                      "Legacy Nightly published on this day. Do not mix release layouts.")
+              # Only plan may skip a duplicate. A built, superseded draft must not
+              # return success without public readback. Recheck already public bytes.
+              if tag not in public or before_publish:
+                  prefix = "kvclient-nightly/daily-develop-" + day
+                  for current in public:
+                      if current.startswith(prefix):
+                          old = re.fullmatch(re.escape(prefix) + r"(?:-([1-9][0-9]{0,2}))?", current)
+                          require(old and old[1] != "1" and env["ONCE_DAILY"] != "true" and
+                                  int(old[1] or 1) < n, "Another Nightly is public. Leave this draft untouched.")
+              return rows
+
+          releases = [r for r in public_inventory() if r["tag_name"] == tag]
           if releases:
               release, = releases
               require(release["prerelease"] and release["body"].replace("\r\n", "\n") == marker and
@@ -775,6 +771,8 @@ jobs:
                       upload(name)
               current, missing, assets = inspect()
               require(current["draft"] and not missing and not tag_exists(), "Incomplete draft or tag conflict")
+              # A legacy runner or another writer may have published while attachments were uploading.
+              public_inventory(before_publish=True)
               api(path, "PATCH", dict(draft=False, prerelease=True, make_latest="false"))
           current, missing, assets = inspect()
           ref = api(root + "/git/ref/tags/" + tag)
@@ -786,7 +784,6 @@ jobs:
               print("urls=" + json.dumps(urls, separators=(",", ":")), file=output)
           print(current["html_url"])
       - name: Read all published assets back without credentials
-        if: steps.publish.outputs.duplicate != 'true'
         shell: python3 -I {0}
         env:
           URLS: ${{ steps.publish.outputs.urls }}
