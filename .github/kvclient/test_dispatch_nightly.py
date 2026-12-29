@@ -9,6 +9,7 @@ import unittest
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -51,7 +52,11 @@ def public_fixture(chip, n, day, sha):
         draft=False,
         prerelease=True,
         target_commitish=sha,
-        body=f"Workflow: {sha}\r\nRun: {d.WEB}/actions/runs/{n}\r\n",
+        body=(
+            f"Workflow: {sha}\r\nRun: {d.WEB}/actions/runs/{n}\r\n"
+            f"Source: https://github.com/ModelEngine-Group/unified-cache-management/commit/{'b' * 40}\n"
+            f"Artifact: {1000+n}\nManifest SHA256: {'c'*64}\nWheel SHA256: {'c'*64}"
+        ),
         assets=[
             dict(
                 name=name,
@@ -67,6 +72,19 @@ def public_fixture(chip, n, day, sha):
     owner = owner_run(n, chip, "workflow_dispatch", day, sha)
     ref = dict(ref=f"refs/tags/{tag}", object=dict(type="commit", sha=sha))
     return release, owner, ref
+
+
+def artifact(run, n, chip, kind="product", attempt=1, legacy=False):
+    code = "b" * (12 if legacy or kind == "reservation" else 40)
+    marker = "-m" + "c" * 64 if kind == "product" and not legacy else ""
+    prefix = "" if kind == "product" else kind + "-"
+    rid = run["id"]
+    return dict(
+        name=f"{prefix}kvclient-nightly-20261224-{n}-{code}-{chip.lower()}-arm64-cp312-{rid}-try-{attempt}{marker}",
+        workflow_run=dict(id=rid, head_sha=run["head_sha"], head_branch="develop"),
+        expired=False,
+        id={"product": 1000, "reservation": 2000, "evidence": 3000}[kind] + n,
+    )
 
 
 class DispatchTests(unittest.TestCase):
@@ -126,9 +144,26 @@ class DispatchTests(unittest.TestCase):
     def owner(self, rid=65, chip="A5", event="workflow_dispatch"):
         return owner_run(rid, chip, event, "20261224", self.sha)
 
-    def release(self, chip, n):
+    def register(self, run, artifacts=(), jobs=None):
+        rid = run["id"]
+        path = f"/actions/runs/{rid}"
+        rows = self.responses[d.WORKFLOW + "/runs"]["workflow_runs"]
+        rows[:] = [x for x in rows if x["id"] != rid] + [run]
+        self.responses[path] = run
+        self.responses[path + "/artifacts"] = dict(artifacts=list(artifacts))
+        self.responses[path + f"/attempts/{run['run_attempt']}/jobs"] = {
+            "jobs": jobs or []
+        }
+
+    def release(self, chip, n, *, legacy=False):
         release, owner, ref = public_fixture(chip, n, "20261224", self.sha)
-        self.responses[f"/actions/runs/{n}"] = owner
+        self.register(
+            owner,
+            [
+                artifact(owner, n, chip, k, legacy=legacy)
+                for k in ("reservation", "product")
+            ],
+        )
         self.responses["/git/ref/tags/" + release["tag_name"]] = ref
         return release
 
@@ -215,7 +250,7 @@ class DispatchTests(unittest.TestCase):
             {"draft": False, "tag_name": "kvclient-nightly/develop-20261224"},
         ]
         self.responses[d.WORKFLOW + "/runs"]["workflow_runs"].append(
-            {"status": "completed", "conclusion": "failure"}
+            dict(self.owner(chip="A2"), status="completed", conclusion="failure")
         )
         self.responses["/actions/variables/KVCLIENT_NIGHTLY_TRIGGER"] = {
             "value": "external"
@@ -323,7 +358,7 @@ class DispatchTests(unittest.TestCase):
         for chip in ("A2", "A5"):
             for event in ("workflow_dispatch", "schedule"):
                 row = self.owner(71, chip, event)
-                self.responses[d.WORKFLOW + "/runs"]["workflow_runs"] = [row]
+                self.register(row)
                 for status in d.IN_FLIGHT:
                     row.update(status=status, conclusion=None)
                     result = d.dispatch(self.api, run=True, chip=chip)
@@ -353,8 +388,10 @@ class DispatchTests(unittest.TestCase):
         for chip, other in (("A2", "A5"), ("A5", "A2")):
             first = [self.release(chip, 2)] + [self.release(other, 999)] * 99
             latest = self.release(chip, 10)
-            second = [dict(self.release(chip, 11), draft=True), latest]
-            run = self.owner(10, chip, "schedule")
+            draft, _, _ = public_fixture(chip, 11, "20261224", self.sha)
+            second = [dict(draft, draft=True), latest]
+            run = self.responses["/actions/runs/10"]
+            run.update(self.owner(10, chip, "schedule"))
 
             def api(path, *args, **kwargs):
                 if path.startswith("/releases?"):
@@ -450,6 +487,354 @@ class DispatchTests(unittest.TestCase):
                 d.dispatch(self.api, run=True)
             self.assertNotIn("sensitive", str(caught.exception))
             self.assertEqual(len(self.posts()), 1)
+
+    def status(self, chip="A5", day="20261224"):
+        return d.nightly_status(self.api, chip=chip, day=day)
+
+    def test_read_only_receipt_new_and_legacy(self):
+        for chip in ("A2", "A5"):
+            for legacy in (True, False):
+                release = self.release(chip, 1, legacy=legacy)
+                self.responses["/releases"] = [release]
+                self.calls.clear()
+                snap = self.status(chip)
+                self.assertTrue(snap["complete"], snap)
+                self.assertEqual(snap["status"], "already_published")
+                record = snap["latest_published"]
+                self.assertEqual(record, snap["latest_build"])
+                self.assertEqual(record["run_id"], 1)
+                self.assertEqual(record["source_sha"], "b" * 40)
+                self.assertEqual(record["manifest_sha256"], "c" * 64)
+                self.assertEqual(record["wheel_sha256"], "c" * 64)
+                self.assertEqual(record["release_id"], 101)
+                self.assertEqual(record["artifact_id"], 1001)
+                self.assertEqual(
+                    record["evidence_level"], "legacy" if legacy else "manifest"
+                )
+                self.assertTrue(
+                    all(m == "GET" and "/variables" not in p for m, p, _ in self.calls)
+                )
+
+    def test_reservation_prefix_and_full_source_are_order_independent(self):
+        for chip in ("A2", "A5"):
+            release = self.release(chip, 1)
+            self.responses["/releases"] = [release]
+            run = self.responses["/actions/runs/1"]
+            items = [
+                artifact(run, 1, chip, kind)
+                for kind in ("product", "evidence", "reservation")
+            ]
+            for order in permutations(items):
+                self.register(run, order)
+                self.assertEqual(self.status(chip)["status"], "already_published")
+            changed = items[1]["name"].replace("b" * 40, "b" * 12 + "a" * 28)
+            with patch.dict(items[1], name=changed):
+                self.assertEqual(self.status(chip)["status"], "unknown")
+            with patch.dict(items[2], id=items[0]["id"]):
+                self.assertEqual(self.status(chip)["status"], "unknown")
+        self.assertFalse(self.posts())
+
+    def test_only_failure_prevents_redispatch(self):
+        for chip in ("A2", "A5"):
+            r = dict(self.owner(31, chip), conclusion="failure")
+            self.register(
+                r,
+                [artifact(r, 1, chip, "reservation")],
+                [dict(name="build", conclusion="failure")],
+            )
+            snap = self.status(chip)
+            self.assertEqual(snap["status"], "failed")
+            self.assertTrue(snap["complete"])
+            self.assertIsNone(snap["latest_published"])
+            self.assertEqual(snap["latest_build"]["sequence"], 1)
+            self.assertEqual(snap["latest_build"]["phase"], "build")
+            self.assertEqual(snap["latest_build"]["source_prefix"], "b" * 12)
+            self.assertIsNone(snap["latest_build"]["source_sha"])
+            self.assertEqual(snap["latest_build"]["url"], d.WEB + "/actions/runs/31")
+            self.assertEqual(
+                d.dispatch(self.api, run=True, chip=chip)["status"], "failed"
+            )
+            other = "A2" if chip == "A5" else "A5"
+            self.assertEqual(self.status(other)["status"], "ready")
+        self.assertFalse(self.posts())
+
+    def test_newer_unpublished_and_queued_never_mask_failure(self):
+        r = dict(self.owner(3), conclusion="failure")
+        self.responses["/releases"] = [self.release("A5", 1)]
+        self.register(
+            r,
+            [artifact(r, 2, "A5", "reservation")],
+            [dict(name="build", conclusion="failure")],
+        )
+        for state, conclusion, expected in (
+            ("completed", "failure", "failed"),
+            ("completed", "cancelled", "cancelled"),
+            ("queued", None, "in_progress"),
+            ("in_progress", None, "in_progress"),
+        ):
+            r.update(status=state, conclusion=conclusion)
+            self.responses[d.WORKFLOW + "/runs"]["workflow_runs"].reverse()
+            snap = self.status()
+            self.assertTrue(snap["complete"], snap)
+            self.assertEqual(snap["status"], expected)
+            self.assertEqual(snap["latest_build"]["sequence"], 2)
+            self.assertEqual(snap["latest_published"]["sequence"], 1)
+            self.assertEqual(d.dispatch(self.api, run=True)["status"], expected)
+        self.assertFalse(self.posts())
+
+    def test_before_reservation_and_skipped_duplicate(self):
+        self.responses["/releases"] = [self.release("A5", 1)]
+        owner = self.owner(5)
+        self.register(
+            owner,
+            jobs=[
+                dict(name="plan", conclusion="success"),
+                dict(name="build", conclusion="skipped"),
+                dict(name="publish", conclusion="skipped"),
+            ],
+        )
+        self.assertEqual(self.status()["latest_build"]["run_id"], 1)
+        self.register(
+            dict(self.owner(6), conclusion="failure"),
+            jobs=[dict(name="plan", conclusion="failure")],
+        )
+        snap = self.status()
+        self.assertEqual(snap["status"], "failed")
+        self.assertIsNone(snap["latest_build"]["sequence"])
+        self.assertIsNone(snap["latest_build"]["source_sha"])
+        self.assertIsNone(snap["latest_build"]["run_attempt"])
+        self.assertEqual(snap["latest_build"]["phase"], "plan")
+        self.assertEqual(snap["latest_published"]["run_id"], 1)
+        self.assertFalse(self.posts())
+
+    def test_failed_publish_and_successful_publish_only_retry(self):
+        release = self.release("A5", 1)
+        run = self.responses["/actions/runs/1"]
+        run.update(conclusion="failure")
+        self.responses["/actions/runs/1/attempts/1/jobs"] = {
+            "jobs": [dict(name="publish", conclusion="failure")]
+        }
+        snap = self.status()
+        self.assertEqual(snap["status"], "failed")
+        self.assertEqual(snap["latest_build"]["phase"], "publish")
+        self.assertIsNone(snap["latest_published"])
+        self.responses["/releases"] = [release]
+        run.update(run_attempt=2)
+        self.responses["/actions/runs/1/attempts/2/jobs"] = {
+            "jobs": [
+                dict(
+                    name="publish",
+                    conclusion="failure",
+                    steps=[
+                        dict(
+                            name="Read all three published assets back without credentials",
+                            conclusion="failure",
+                        )
+                    ],
+                )
+            ]
+        }
+        snap = self.status()
+        self.assertEqual(snap["latest_build"]["phase"], "readback")
+        self.assertEqual(snap["latest_build"]["run_attempt"], 1)
+        self.assertIsNone(snap["latest_published"])
+        with self.assertRaises(d.CheckError):
+            d.dispatch(self.api, run=True)
+        run.update(run_attempt=3, conclusion="success")
+        retry = dict(name="publish", conclusion="success", steps=[])
+        self.responses["/actions/runs/1/attempts/3/jobs"] = {"jobs": [retry]}
+        self.assertEqual(self.status()["status"], "unknown")
+        retry["steps"].append(
+            dict(
+                name="Read all three published assets back without credentials",
+                conclusion="success",
+            )
+        )
+        snap = self.status()
+        self.assertEqual(snap["status"], "already_published")
+        self.assertEqual(snap["latest_published"]["run_attempt"], 1)
+        self.assertEqual(snap["latest_published"]["published_attempt"], 3)
+        # A late retry of 001 only re-reads its publication. It is not a new build.
+        run["run_started_at"] = "2026-12-24T05:00:00Z"
+        failed = dict(
+            self.owner(9), conclusion="failure", created_at="2026-12-24T04:00:00Z"
+        )
+        self.register(failed, jobs=[dict(name="plan", conclusion="failure")])
+        snap = self.status()
+        self.assertEqual(snap["status"], "failed")
+        self.assertEqual(snap["latest_build"]["run_id"], 9)
+        self.assertEqual(snap["latest_published"]["run_id"], 1)
+        self.assertFalse(self.posts())
+
+    def test_actual_reservation_date_and_conflicting_numbers(self):
+        release = self.release("A2", 2)
+        self.responses["/releases"] = [release]
+        run = self.responses["/actions/runs/2"]
+        run.update(run_attempt=2)
+        later = dict(
+            artifact(run, 2, "A2", "reservation", 2), created_at="2026-12-24T04:00:00Z"
+        )
+        first = artifact(run, 1, "A2", "reservation")
+        self.register(run, [first, later, artifact(run, 2, "A2", "product", 2)])
+        bad = dict(
+            self.owner(4, "A2"), conclusion="failure", created_at="2026-12-24T02:00:00Z"
+        )
+        self.register(bad, jobs=[dict(name="plan", conclusion="failure")])
+        self.assertEqual(self.status("A2")["status"], "already_published")
+        with patch.dict(first, name=first["name"].replace("-1-b", "-2-b")):
+            self.assertEqual(self.status("A2")["status"], "unknown")
+        self.register(bad, [artifact(bad, 2, "A2", "reservation")])
+        self.assertEqual(self.status("A2")["status"], "unknown")
+        self.assertFalse(self.posts())
+
+    def test_rebuild_uses_actual_attempt_and_sequence_not_api_order(self):
+        release = self.release("A5", 2)
+        row = self.responses["/actions/runs/2"]
+        row.update(run_attempt=2)
+        records = [
+            artifact(row, 2, "A5", "product", 2),
+            artifact(row, 2, "A5", "reservation", 2),
+            artifact(row, 1, "A5", "reservation", 1),
+        ]
+        self.register(row, records)
+        self.responses["/releases"] = [release]
+        snap = self.status()
+        self.assertEqual(snap["latest_build"]["run_attempt"], 2)
+        self.assertEqual(snap["latest_build"]["artifact_id"], 1002)
+        self.assertEqual(snap["latest_build"]["sequence"], 2)
+        self.assertEqual(snap["status"], "already_published")
+
+    def test_artifact_and_published_identity_must_agree(self):
+        for chip in ("A2", "A5"):
+            release = self.release(chip, 1)
+            self.responses["/releases"] = [release]
+            product = self.responses["/actions/runs/1/artifacts"]["artifacts"][1]
+            name = product["name"]
+            owner = product["workflow_run"]
+            body = release["body"]
+            for obj, change in [
+                (release, dict(body=body.replace("Artifact: 1001", "Artifact: 5000"))),
+                (release, dict(body=body.replace("b" * 40, "b" * 12 + "d" * 28))),
+                (release, dict(body=body + "\nArtifact: 1001")),
+                (release["assets"][2], dict(digest="sha256:" + "a" * 64)),
+                (owner, dict(id=2)),
+                (owner, dict(head_sha="d" * 40)),
+                (product, dict(expired=True)),
+                (product, dict(id=2001)),
+                (product, dict(name=name.replace("-1-" + "b" * 40, "-2-" + "b" * 40))),
+                (product, dict(name=name.replace("20261224", "20261223"))),
+                (product, dict(name=name.replace("try-1", "try-2"))),
+                (product, dict(name=name.replace("-m" + "c" * 64, ""))),
+                (product, dict(name=name.replace("c" * 64, "e" * 64))),
+            ]:
+                with self.subTest(chip=chip, change=change), patch.dict(obj, change):
+                    self.assertEqual(self.status(chip)["status"], "unknown")
+                    with self.assertRaises(d.CheckError):
+                        d.dispatch(self.api, chip=chip, run=True)
+            # Even changing both release fields cannot replace the digest recorded by Actions.
+            with (
+                patch.dict(
+                    release,
+                    body=body.replace(
+                        "Manifest SHA256: " + "c" * 64, "Manifest SHA256: " + "d" * 64
+                    ),
+                ),
+                patch.dict(release["assets"][0], digest="sha256:" + "d" * 64),
+            ):
+                self.assertFalse(self.status(chip)["complete"])
+            self.assertEqual(self.status(chip)["status"], "already_published")
+        self.assertFalse(self.posts())
+
+    def test_swapping_public_run_across_targets_or_sequences_blocks(self):
+        for chip, other in (("A2", "A5"), ("A5", "A2")):
+            release = self.release(chip, 1)
+            self.responses["/releases"] = [release]
+            for swapped in (other, chip):
+                self.release(swapped, 2)
+                body = (
+                    release["body"]
+                    .replace("/actions/runs/1", "/actions/runs/2")
+                    .replace("Artifact: 1001", "Artifact: 1002")
+                )
+                with patch.dict(release, body=body):
+                    result = self.status(chip)
+                    self.assertFalse(result["complete"])
+                    self.assertEqual(result["status"], "unknown")
+                    with self.assertRaises(d.CheckError):
+                        d.dispatch(self.api, chip=chip, run=True)
+            self.responses[d.WORKFLOW + "/runs"]["workflow_runs"].clear()
+        self.assertFalse(self.posts())
+
+    def test_status_requires_consistent_pages_and_authoritative_owners(self):
+        self.responses["/releases"] = [self.release("A5", 1)]
+        inventory = self.responses[d.WORKFLOW + "/runs"]
+        owner = self.responses["/actions/runs/1"]
+        for obj, values in [
+            (inventory, dict(workflow_runs=[])),
+            (inventory, dict(workflow_runs=[owner, owner])),
+            (inventory, dict(workflow_runs=[dict(owner, run_attempt=2)])),
+            (inventory, dict(total_count=2)),
+            (self.responses["/actions/runs/1/artifacts"], dict(total_count=3)),
+            (self.responses, {"/actions/runs/1/artifacts": TimeoutError("sensitive")}),
+            (
+                self.responses,
+                {
+                    "/releases": urllib.error.HTTPError(
+                        "api", 403, "sensitive", {}, None
+                    )
+                },
+            ),
+        ]:
+            with patch.dict(obj, values):
+                snap = self.status()
+                self.assertFalse(snap["complete"])
+                self.assertEqual(snap["status"], "unknown")
+                self.assertNotIn("sensitive", snap["reason"])
+                with self.assertRaises(d.CheckError):
+                    d.dispatch(self.api, run=True)
+        self.assertFalse(self.posts())
+
+    def test_status_can_query_history_without_a_dispatch_credential(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(d, "credential") as credential,
+            patch.object(d, "client", return_value=self.api) as factory,
+            patch.object(
+                sys,
+                "argv",
+                ["dispatch", "--status", "--chip", "A2", "--date", "20261223"],
+            ),
+            patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertEqual(d.main(), 0)
+            self.assertEqual(json.loads(out.getvalue())["status"], "ready")
+            self.assertIn("2026-12-22T16%3A00%3A00Z", self.calls[-1][1])
+            factory.assert_called_once_with(None, read_only=True)
+            credential.assert_not_called()
+        for day in ("20261223", "20261225", "20260229", ""):
+            with self.assertRaises(d.CheckError):
+                d.dispatch(self.api, run=True, chip="A2", day=day)
+        self.assertFalse(self.posts())
+        self.assertEqual(
+            d.dispatch(self.api, run=True, chip="A2", day="20261224")["status"],
+            "dispatched",
+        )
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_partial_get_or_post_is_never_retried(self):
+        error = d.http.client.IncompleteRead(b"sensitive")
+        with patch.dict(self.responses, {"/releases": error}):
+            snap = self.status()
+            self.assertEqual(snap["status"], "unknown")
+            self.assertFalse(snap["complete"])
+            self.assertNotIn("sensitive", snap["reason"])
+            with self.assertRaises(d.CheckError):
+                d.dispatch(self.api, run=True)
+        self.assertFalse(self.posts())
+        self.responses[d.WORKFLOW + "/dispatches"] = error
+        with self.assertRaises(d.DispatchUnconfirmed):
+            d.dispatch(self.api, run=True)
+        self.assertEqual(len(self.posts()), 1)
 
     @patch.dict(os.environ, {"GH_TOKEN": "test-only"}, clear=True)
     def test_injected_credential_takes_priority(self):

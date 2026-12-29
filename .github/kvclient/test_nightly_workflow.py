@@ -374,7 +374,10 @@ class WorkflowTests(unittest.TestCase):
             MANIFEST=digest(manifest),
         )
         self.rows["actions/artifacts/43"] = dict(
-            workflow_run=dict(id=42, head_sha=SHA), expired=False
+            id=43,
+            name=f"kvclient-nightly-{DAY}-1-{SDK}-{chip.lower()}-arm64-cp312-42-try-1-m{digest(manifest)}",
+            workflow_run=dict(id=42, head_sha=SHA),
+            expired=False,
         )
         self.rows["actions/artifacts/43/zip"] = archive.getvalue()
         note = (
@@ -420,6 +423,78 @@ class WorkflowTests(unittest.TestCase):
             ]
         ]
         return args, own, blobs
+
+    def test_mixed_reservations_and_sealed_products_survive_retries(self):
+        plan = self.step("plan")
+        self.rows["actions/runs/41"] = dict(
+            event="schedule",
+            path=FILE,
+            head_branch=d.REF,
+            head_repository={"full_name": REPO},
+        )
+        artifacts = self.rows["actions/artifacts?per_page=100"][0]["artifacts"]
+        for n, kind, source, marker in (
+            (3, "reservation-", SDK[:12], ""),
+            (5, "evidence-", SDK, ""),
+            (7, "", SDK, "-m" + "c" * 64),
+        ):
+            name = f"{kind}kvclient-nightly-{DAY}-{n}-{source}-a2-arm64-cp312-41-try-1{marker}"
+            artifacts.append(
+                dict(name=name, workflow_run=dict(id=41, head_branch=d.REF))
+            )
+            output = self.step(
+                "build",
+                SPEC=plan["spec"],
+                ARTIFACT_NAME=plan["name"],
+                OCCUPIED=plan.get("occupied", ""),
+                GITHUB_RUN_ATTEMPT="2",
+            )
+            self.assertEqual(json.loads(output["spec"])["sequence"], n + 1)
+            self.assertEqual(
+                output["name"],
+                f"kvclient-nightly-{DAY}-{n+1}-{SDK}-a2-arm64-cp312-42-try-2",
+            )
+            self.assertEqual(
+                output["reservation"],
+                f"kvclient-nightly-{DAY}-{n+1}-{SDK[:12]}-a2-arm64-cp312-42-try-2",
+            )
+        reservation = next(
+            s
+            for s in JOBS["build"]["steps"]
+            if s.get("with", {}).get("path") == "reservation.json"
+        )
+        self.assertEqual(
+            reservation["with"]["name"],
+            "reservation-${{ steps.identity.outputs.reservation }}",
+        )
+        upload = next(s for s in JOBS["build"]["steps"] if s.get("id") == "upload")
+        name = upload["with"]["name"]
+        self.assertIn(
+            ".build_type == 'nightly' && format('-m{0}', steps.seal.outputs.manifest) || ''",
+            name,
+        )
+        self.assertEqual(upload["with"]["retention-days"], "7")
+
+    def test_publish_checks_artifact_before_downloading_or_writing(self):
+        for chip in ("A2", "A5"):
+            args, _, _ = self.publish_fixture(chip)
+            record = self.rows["actions/artifacts/43"]
+            del self.rows["actions/artifacts/43/zip"]
+            name = record["name"]
+            for values in (
+                dict(id=44),
+                dict(expired=True),
+                dict(name=name.replace(SDK, SDK[:12])),
+                dict(name=name.replace("-try-1", "-try-2")),
+                dict(name=name.replace(args["MANIFEST"], "d" * 64)),
+                dict(name=name.replace("-m" + args["MANIFEST"], "")),
+                dict(workflow_run=dict(id=99, head_sha=SHA)),
+            ):
+                with (
+                    patch.dict(record, values),
+                    self.assertRaisesRegex(SystemExit, "Wrong or expired artifact"),
+                ):
+                    self.step("publish", **args)
 
     def test_publish_rechecks_newest_public_owner_without_writing(self):
         for chip in ("A2", "A5"):

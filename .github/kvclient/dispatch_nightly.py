@@ -1,9 +1,22 @@
 #!/usr/bin/env python3
 """Check or request one chip's Beijing-day Nightly (Python 3.9+).
 
+    python3 .github/kvclient/dispatch_nightly.py --status --chip A2 --date 20261229
     python3 .github/kvclient/dispatch_nightly.py --check --chip A2
     python3 .github/kvclient/dispatch_nightly.py --run --chip A2
     python3 .github/kvclient/dispatch_nightly.py --run  # A5, as before
+
+--status is GET-only and needs Actions and Contents read. It reports the latest
+build separately from the public candidate. An incomplete result never authorizes
+a dispatch. Only --status accepts a historical date. --run always supplies today's
+Beijing date and refuses to retry failed or uncertain work automatically.
+Use a synchronized host clock and pass --date when a batch has a fixed date.
+ready means no matching run or release. Only already_published is eligible for
+the consumer's own verification. An earlier latest_published can coexist with
+a failed latest_build. Save the receipt while the Actions artifacts still exist.
+run_attempt identifies the actual build, published_attempt the verified publish.
+A manifest receipt binds the digest to Actions. Legacy receipts require extra
+care comparing the downloaded manifest, Release and original Run identity.
 
 This standalone file installs no scheduler. Invoke separately for each chip.
 Use an injected GH_TOKEN / GITHUB_TOKEN, GitHub CLI, or an existing Git
@@ -22,6 +35,7 @@ in the GitHub UI only for an intentional, separately numbered rebuild.
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
@@ -48,6 +62,10 @@ IN_FLIGHT = {"queued", "in_progress", "pending", "requested", "waiting"}
 
 class CheckError(Exception):
     """Only fixed, non-sensitive messages may reach the caller."""
+
+
+class DispatchUnconfirmed(CheckError):
+    """A POST was attempted. Reconcile by GET; never replay it on transport error."""
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -96,14 +114,14 @@ def credential():
     raise CheckError("No non-interactive GitHub credential available")
 
 
-def client(token):
-    if not token or any(c.isspace() for c in token):
+def client(token, *, read_only=False):
+    if (not token and not read_only) or (token and any(c.isspace() for c in token)):
         raise CheckError("Invalid GitHub credential")
     opener = urllib.request.build_opener(NoRedirect())
 
     def request(path, payload=None, optional=False):
         if (path != "" and not path.startswith("/")) or (
-            payload is not None and path != WORKFLOW + "/dispatches"
+            payload is not None and (read_only or path != WORKFLOW + "/dispatches")
         ):
             raise CheckError("Unexpected GitHub endpoint")
         req = urllib.request.Request(
@@ -114,7 +132,7 @@ def client(token):
                 "X-GitHub-Api-Version": "2026-03-10",
                 "Accept": "application/vnd.github+json",
                 "Content-Type": "application/json",
-                "Authorization": "Bearer " + token,
+                **({"Authorization": "Bearer " + token} if token else {}),
             },
         )
         try:
@@ -126,7 +144,7 @@ def client(token):
             raise CheckError(
                 f"GitHub HTTP {exc.code} for {path.split('?')[0]}"
             ) from None
-        except (OSError, ValueError) as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             raise CheckError(
                 f"GitHub response unavailable ({type(exc).__name__})"
             ) from None
@@ -168,7 +186,11 @@ def check_owner(row, day, chip):
     except (AttributeError, KeyError, ValueError):
         raise CheckError("Invalid Nightly run creation time") from None
     if (
-        not created.tzinfo
+        type(row.get("id")) is not int
+        or row["id"] <= 0
+        or type(row.get("run_attempt")) is not int
+        or row["run_attempt"] <= 0
+        or not created.tzinfo
         or created.astimezone(BEIJING).strftime("%Y%m%d") != day
         or row.get("path") != FILE
         or row.get("head_branch") != REF
@@ -217,7 +239,48 @@ def check_assets(assets, tag, filename):
             raise CheckError("Unexpected public asset URL")
 
 
-def check_release(api, release, day, chip, sequence):
+def _release_record(release, run, version, sequence):
+    """Match the public index to release fields. The Actions record is checked separately."""
+    lines = release["body"].splitlines()
+
+    def field(key, pattern):
+        values = [line for line in lines if line.startswith(key + ":")]
+        match = len(values) == 1 and re.fullmatch(key + ": " + pattern, values[0])
+        if not match:
+            raise CheckError(f"Missing or conflicting release field: {key}")
+        return match[1]
+
+    source = field(
+        "Source",
+        r"https://github\.com/ModelEngine-Group/unified-cache-management/commit/([0-9a-f]{40})",
+    )
+    manifest = field("Manifest SHA256", "([0-9a-f]{64})")
+    wheel = field("Wheel SHA256", "([0-9a-f]{64})")
+    for asset in release["assets"]:
+        wanted = manifest if asset["name"] == "wheel-result.json" else wheel
+        if asset["name"] != "SHA256SUMS" and asset["digest"] != "sha256:" + wanted:
+            raise CheckError("Published asset and release digest disagree")
+    return dict(
+        **run_info(run["id"]),
+        tag=release["tag_name"],
+        release_id=release["id"],
+        artifact_id=int(field("Artifact", "([1-9][0-9]*)")),
+        sequence=sequence,
+        version=version,
+        workflow_sha=run["head_sha"],
+        source_sha=source,
+        manifest_sha256=manifest,
+        wheel_sha256=wheel,
+    )
+
+
+def _version(day, chip, sequence):
+    return f"{BASE_VERSION}.dev{day}{sequence:03d}+develop" + (
+        ".a5" if chip == "A5" else ""
+    )
+
+
+def check_release(api, release, day, chip, sequence, *, details=False):
     tag = release["tag_name"]
     if (
         type(release["id"]) is not int
@@ -226,8 +289,7 @@ def check_release(api, release, day, chip, sequence):
         or release["prerelease"] is not True
     ):
         raise CheckError("Expected a public prerelease")
-    variant = ".a5" if chip == "A5" else ""
-    version = f"{BASE_VERSION}.dev{day}{sequence:03d}+develop{variant}"
+    version = _version(day, chip, sequence)
     check_assets(
         release["assets"],
         tag,
@@ -250,10 +312,7 @@ def check_release(api, release, day, chip, sequence):
     sha = row["head_sha"]
     ref = api("/git/ref/tags/" + tag)
     if (
-        type(row["id"]) is not int
-        or row["id"] != rid
-        or type(row["run_attempt"]) is not int
-        or row["run_attempt"] < 1
+        row["id"] != rid
         or release["target_commitish"] != sha
         or [s for s in lines if s.startswith("Workflow:")] != [f"Workflow: {sha}"]
         or ref["ref"] != "refs/tags/" + tag
@@ -261,6 +320,9 @@ def check_release(api, release, day, chip, sequence):
         or ref["object"]["sha"] != sha
     ):
         raise CheckError("Release, tag and original workflow do not match")
+    receipt = _release_record(release, row, version, sequence)
+    if details:
+        return receipt, row
     if row["status"] in IN_FLIGHT:
         return {"status": "in_progress", **run_info(rid)}
     if row["status"] != "completed" or row["conclusion"] != "success":
@@ -268,7 +330,7 @@ def check_release(api, release, day, chip, sequence):
     return {"status": "already_published", "tag": tag, **run_info(rid)}
 
 
-def public_status(api, releases, day, chip):
+def public_status(api, releases, day, chip, *, details=False):
     """Use the same highest canonical sequence in preflight, plan and publication."""
     stream = "a5-develop" if chip == "A5" else "develop"
     prefix = f"kvclient-nightly/{stream}-{day}"
@@ -288,7 +350,7 @@ def public_status(api, releases, day, chip):
         return None
     highest = max(public)
     try:
-        return check_release(api, public[highest], day, chip, highest)
+        return check_release(api, public[highest], day, chip, highest, details=details)
     except (CheckError, KeyError, AttributeError, TypeError, ValueError) as exc:
         reason = str(exc) if isinstance(exc, CheckError) else "Invalid release metadata"
         raise CheckError(f"{chip} {day} #{highest}: {reason}. {RECOVERY}") from None
@@ -306,36 +368,300 @@ def workflow_duplicate(api, releases, day, chip, run):
     return result["status"]
 
 
-def covered(api, start, day, chip="A5"):
-    result = public_status(api, pages(api, "/releases"), day, chip)
-    if result:
-        return result
-    since = start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    until = (start + timedelta(days=1, seconds=-1)).astimezone(timezone.utc)
+_ARTIFACT = re.compile(
+    r"(?P<kind>reservation-|evidence-)?kvclient-nightly-(?P<day>[0-9]{8})-"
+    r"(?P<seq>[1-9][0-9]{0,2})-(?P<source>[0-9a-f]{12}|[0-9a-f]{40})-"
+    r"(?P<chip>a2|a5)-arm64-cp312-(?P<id>[1-9][0-9]*)-try-(?P<attempt>[1-9][0-9]*)"
+    r"(?:-m(?P<manifest>[0-9a-f]{64}))?"
+)
+
+
+def _attempts(api, row, day, chip):
+    """One number per actual build. Retrying just publish reuses the original one."""
+    rid = row["id"]
+    records, ids = {}, set()
+    for item in pages(api, f"/actions/runs/{rid}/artifacts", "artifacts"):
+        m = _ARTIFACT.fullmatch(item["name"])
+        owner = item["workflow_run"]
+        if (
+            not m
+            or m["chip"] != chip.lower()
+            or m["day"] != day
+            or int(m["id"]) != rid
+            or owner["id"] != rid
+            or owner["head_branch"] != REF
+            or owner["head_sha"] != row["head_sha"]
+            or item["expired"] is not False
+            or type(item["id"]) is not int
+            or item["id"] < 1
+            or item["id"] in ids
+        ):
+            raise CheckError("Unexpected or expired Nightly artifact")
+        ids.add(item["id"])
+        attempt, seq, source = int(m["attempt"]), int(m["seq"]), m["source"]
+        kind = m["kind"] or "product"
+        record = records.setdefault(attempt, {"sequence": seq, "prefix": source[:12]})
+        if (
+            attempt > row["run_attempt"]
+            or seq != record["sequence"]
+            or source[:12] != record["prefix"]
+            or kind in record
+            or bool(m["manifest"]) != (kind == "product" and len(source) == 40)
+        ):
+            raise CheckError("Conflicting Nightly build identity")
+        # Reservations keep the old prefix. Evidence and product must agree in full.
+        if kind != "reservation-" or len(source) == 40:
+            if record.setdefault("source", source) != source:
+                raise CheckError("Conflicting build source SHAs")
+        record[kind] = item["id"]
+        if kind == "product":
+            record["manifest"] = m["manifest"]
+        elif kind == "reservation-":
+            record["reserved_at"] = item.get("created_at")
+    seqs = [records[i]["sequence"] for i in sorted(records)]
+    if seqs != sorted(set(seqs)):
+        raise CheckError("Non-increasing Nightly build numbers")
+    return records
+
+
+def _phase(api, row):
+    """Read jobs only for failures, retries and successful runs without a product."""
+    path = f"/actions/runs/{row['id']}/attempts/{row['run_attempt']}/jobs"
+    jobs = {j["name"]: j for j in pages(api, path, "jobs")}
+    publish = jobs.get("publish", {})
+    readback = [
+        s["conclusion"]
+        for s in publish.get("steps", [])
+        if s["name"].startswith("Read all three published assets")
+    ]
+    if row["conclusion"] == "success":
+        if (
+            jobs.get("plan", {}).get("conclusion") == "success"
+            and jobs.get("build", {}).get("conclusion") == "skipped"
+            and publish.get("conclusion") == "skipped"
+        ):
+            return "duplicate"
+        if publish.get("conclusion") == "success" and readback == ["success"]:
+            return "published"
+        raise CheckError("Successful retry lacks verified publication")
+    for name in ("inventory", "plan", "build", "publish", "retry-guard"):
+        job = jobs.get(name)
+        if job and job["conclusion"] not in ("success", "skipped"):
+            if name == "publish" and any(
+                v not in ("skipped", "success") for v in readback
+            ):
+                return "readback"
+            return name
+    return "workflow"
+
+
+def _run_record(api, row, day, chip):
+    rid, attempt = row["id"], row["run_attempt"]
+    if row["status"] in IN_FLIGHT:
+        status = "in_progress"
+    elif row["status"] == "completed" and row["conclusion"] in (
+        "success",
+        "failure",
+        "cancelled",
+        "timed_out",
+        "startup_failure",
+        "action_required",
+    ):
+        status = {"success": "success", "cancelled": "cancelled"}.get(
+            row["conclusion"], "failed"
+        )
+    else:
+        raise CheckError("Unknown Nightly run status")
+    attempts = _attempts(api, row, day, chip)
+    record = attempts.get(attempt)
+    phase = "build" if record else "pending"
+    if status == "success":
+        if not record:
+            # A publish-only retry may reuse a product, a successful skip cannot.
+            phase = _phase(api, row)
+            if phase == "duplicate" and not attempts:
+                return None
+            if phase != "published" or not attempts:
+                raise CheckError("Cannot bind retry to its build")
+            record = attempts[max(attempts)]
+        if "product" not in record:
+            raise CheckError("Missing product for successful Nightly")
+        phase = "published"
+    elif status != "in_progress":
+        phase = _phase(api, row)
+        if not record and attempts and phase in ("publish", "readback"):
+            record = attempts[max(attempts)]
+    elif record and "product" in record:
+        phase = "publish"
+    n = record["sequence"] if record else None
+    source = record.get("source", record["prefix"]) if record else ""
+    # Never order an old build by the later time of its publish-only retry.
+    stamp = record.get("reserved_at") if record else None
+    if not stamp and (not record or attempt in attempts):
+        stamp = row.get("run_started_at")
+    when = datetime.fromisoformat((stamp or row["created_at"]).replace("Z", "+00:00"))
+    if not when.tzinfo:
+        raise CheckError("Build time requires a timezone")
+    return when, dict(
+        **run_info(rid),
+        chip=chip,
+        business_date=day,
+        status=status,
+        phase=phase,
+        conclusion=row["conclusion"],
+        workflow_sha=row["head_sha"],
+        sequence=n,
+        version=_version(day, chip, n) if n else None,
+        source_sha=source if len(source) == 40 else None,
+        source_prefix=source[:12] or None,
+        attempt=attempt,
+        run_attempt=max(attempts) if record else None,
+        artifact_id=record.get("product") if record else None,
+        manifest_sha256=record.get("manifest") if record else None,
+    )
+
+
+def _bind_public(build, receipt):
+    if (
+        not build["source_prefix"]
+        or not receipt["source_sha"].startswith(build["source_prefix"])
+        or (build["source_sha"] and build["source_sha"] != receipt["source_sha"])
+        or (
+            build["manifest_sha256"]
+            and build["manifest_sha256"] != receipt["manifest_sha256"]
+        )
+        or any(
+            build[k] != receipt[k]
+            for k in ("run_id", "artifact_id", "sequence", "version", "workflow_sha")
+        )
+    ):
+        raise CheckError("Public release does not match the Actions build")
+    level = "manifest" if build["manifest_sha256"] else "legacy"
+    return dict(
+        build, **receipt, published_attempt=build["attempt"], evidence_level=level
+    )
+
+
+def _snapshot(api, chip, day):
+    start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=BEIJING)
+    since = start.astimezone(timezone.utc)
+    until = since + timedelta(days=1, seconds=-1)
+    public = public_status(api, pages(api, "/releases"), day, chip, details=True)
+    receipt, owner = public or (None, None)
+    published = None
+    records = []
+    numbers = set()
+    seen = set()
     for row in pages(
         api,
         WORKFLOW + "/runs",
         "workflow_runs",
         branch=REF,
-        created=f"{since}..{until:%Y-%m-%dT%H:%M:%SZ}",
+        created=f"{since:%Y-%m-%dT%H:%M:%SZ}..{until:%Y-%m-%dT%H:%M:%SZ}",
     ):
-        if row["status"] == "completed" or row["head_branch"] != REF:
-            continue
         if row["event"] not in ("schedule", "workflow_dispatch"):
             continue
-        if row["display_title"] == title(row["event"], chip):
-            check_owner(row, day, chip)
-            if row["status"] not in IN_FLIGHT:
-                raise CheckError("Unknown Nightly run status")
-            return {"status": "in_progress", **run_info(row["id"])}
-    return None
+        if row["display_title"] != title(row["event"], chip):
+            if row["display_title"] == title(
+                row["event"], "A2" if chip == "A5" else "A5"
+            ) or (
+                row["display_title"]
+                in {
+                    f"KV Client {c} FAKE / {mode} / {REF}"
+                    for c in ("A2", "A5")
+                    for mode in ("cron-disabled", "preview", "pr-head")
+                }
+            ):
+                continue
+            raise CheckError("Unrecognized Nightly target")
+        check_owner(row, day, chip)
+        if row["id"] in seen:
+            raise CheckError("Actions inventory changed while reading")
+        seen.add(row["id"])
+        is_owner = owner and owner["id"] == row["id"]
+        if is_owner and any(
+            owner[k] != row[k]
+            for k in ("head_sha", "run_attempt", "status", "conclusion")
+        ):
+            raise CheckError("Original Nightly changed during query")
+        record = _run_record(api, row, day, chip)
+        if record is None:
+            if not receipt or is_owner:
+                raise CheckError("No original publication for skipped run")
+            continue
+        stamp, build = record
+        if is_owner:
+            if build["status"] == "success":
+                published = _bind_public(build, receipt)
+                build = published.copy()
+            else:
+                build["public_tag"] = receipt["tag"]
+        n = build["sequence"]
+        if n is not None:
+            if n in numbers:
+                raise CheckError("Two Nightly runs claimed the same build number")
+            numbers.add(n)
+        records.append(((stamp, row["id"]), build))
+    if owner and owner["id"] not in seen:
+        raise CheckError("Original run missing from Actions history")
+    if not records:
+        return "ready", None, None
+
+    # Sequence outranks API order and retry timestamps. Pre-allocation failures
+    # have no sequence. A newer one must not be hidden by an earlier success.
+    active = [r for r in records if r[1]["status"] == "in_progress"]
+    if active:
+        return "in_progress", max(active)[1], published
+    build = max(records)[1]
+    if build["sequence"] is not None:
+        build = max((r[1] for r in records), key=lambda b: b["sequence"] or 0)
+    if build["status"] == "success":
+        if not published or build["run_id"] != published["run_id"]:
+            raise CheckError("Latest product has no matching verified publication")
+        return "already_published", build, published
+    return build["status"], build, published
+
+
+def nightly_status(api, *, chip, day):
+    """GET-only snapshot. A failed build is a known result, an incomplete scan is not."""
+    result = dict(
+        chip=chip,
+        business_date=day,
+        complete=False,
+        status="unknown",
+        latest_build=None,
+        latest_published=None,
+        reason=None,
+    )
+    if (
+        chip not in ("A2", "A5")
+        or not isinstance(day, str)
+        or not re.fullmatch("[0-9]{8}", day)
+    ):
+        return dict(result, reason="Expected A2/A5 and Beijing YYYYMMDD")
+    try:
+        state, build, public = _snapshot(api, chip, day)
+    except CheckError as exc:
+        return dict(result, reason=str(exc))
+    except (TimeoutError, http.client.HTTPException) as exc:
+        return dict(
+            result, reason=f"GitHub response unavailable ({type(exc).__name__})"
+        )
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return dict(result, reason="Malformed Nightly inventory or date")
+    result.update(
+        complete=True, status=state, latest_build=build, latest_published=public
+    )
+    if state in ("failed", "cancelled"):
+        result["reason"] = f"{build['phase']}: {build['conclusion']}"
+    return result
 
 
 def now():
     return datetime.now(BEIJING)
 
 
-def dispatch(api, *, run=False, chip="A5"):
+def dispatch(api, *, run=False, chip="A5", day=None):
     if chip not in ("A2", "A5"):
         raise CheckError("Select A2 or A5")
     repo = api("")
@@ -375,7 +701,9 @@ def dispatch(api, *, run=False, chip="A5"):
     )
     if fallback_chip not in ("A2", "A5"):
         raise CheckError("KVCLIENT_NIGHTLY_CHIP must be A2 or A5")
-    start = now().replace(hour=0, minute=0, second=0, microsecond=0)
+    start = now()
+    if day is not None and day != start.strftime("%Y%m%d"):
+        raise CheckError("Dispatched Nightly requires today's Beijing date")
     day = start.strftime("%Y%m%d")
     info = dict(
         repository=REPO,
@@ -391,9 +719,22 @@ def dispatch(api, *, run=False, chip="A5"):
             ("A5" if fallback_chip == "A2" else "A2") if dual and not mode else None
         ),
     )
-    previous = covered(api, start, day, chip)
-    if previous:
-        return {**info, **previous}
+    snapshot = nightly_status(api, chip=chip, day=day)
+    if not snapshot["complete"]:
+        raise CheckError(snapshot["reason"] + " " + RECOVERY)
+    if snapshot["status"] != "ready":
+        latest = snapshot["latest_build"]
+        result = dict(info, **run_info(latest["run_id"]), status=snapshot["status"])
+        if snapshot["status"] == "already_published":
+            result["tag"] = snapshot["latest_published"]["tag"]
+        elif snapshot["reason"]:
+            if latest.get("public_tag"):
+                raise CheckError(
+                    f"Public Nightly run {latest['run_id']} failed validation. "
+                    + RECOVERY
+                )
+            result["reason"] = snapshot["reason"]
+        return result
     if not run:
         return {**info, "status": "ready"}
     if api(f"/branches/{REF}")["commit"]["sha"] != sha or now().date() != start.date():
@@ -408,9 +749,16 @@ def dispatch(api, *, run=False, chip="A5"):
         accepted = run_info(reply["workflow_run_id"])
         if reply["html_url"] != accepted["url"]:
             raise CheckError("Unexpected run URL")
-    except (CheckError, KeyError, TypeError, OSError, ValueError) as exc:
+    except (
+        CheckError,
+        KeyError,
+        TypeError,
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+    ) as exc:
         reason = str(exc) if isinstance(exc, CheckError) else "unverified response"
-        raise CheckError(
+        raise DispatchUnconfirmed(
             f"Dispatch not confirmed ({reason}). Inspect {WEB}/actions before retrying"
         ) from None
     return {**info, **accepted, "status": "dispatched"}
@@ -419,7 +767,13 @@ def dispatch(api, *, run=False, chip="A5"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--chip", choices=("A2", "A5"), default="A5")
+    parser.add_argument("--date", help="Beijing YYYYMMDD (history is read-only)")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--status",
+        action="store_true",
+        help="GET build and publication state; never trigger a run",
+    )
     modes.add_argument(
         "--check", action="store_true", help="Read-only preflight (default)"
     )
@@ -428,7 +782,22 @@ def main():
     )
     args = parser.parse_args()
     try:
-        result = dispatch(client(credential()), run=args.run, chip=args.chip)
+        if args.status:
+            token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+            result = nightly_status(
+                client(token, read_only=True),
+                chip=args.chip,
+                day=args.date if args.date is not None else now().strftime("%Y%m%d"),
+            )
+        else:
+            result = dispatch(
+                client(credential()), run=args.run, chip=args.chip, day=args.date
+            )
+    except DispatchUnconfirmed as exc:
+        print(
+            json.dumps({"status": "unconfirmed", "reason": str(exc)}), file=sys.stderr
+        )
+        return 2
     except CheckError as exc:
         print(json.dumps({"status": "blocked", "reason": str(exc)}), file=sys.stderr)
         return 2
@@ -439,7 +808,7 @@ def main():
         )
         return 2
     print(json.dumps(result, sort_keys=True))
-    return 0
+    return 2 if result["status"] in ("unknown", "failed", "cancelled") else 0
 
 
 if __name__ == "__main__":

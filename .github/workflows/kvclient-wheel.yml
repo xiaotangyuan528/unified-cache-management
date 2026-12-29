@@ -58,7 +58,7 @@ concurrency:
 env:
   KVCLIENT_DISPATCH_API: '2'
   # SHA-256 of the committed (LF) dispatch_nightly.py. Verified by the offline tests.
-  KVCLIENT_GUARD_SHA256: '514dc80ce2eb5b530310973c5764c14f936351bd62ec37d5759a01334601a2dd'
+  KVCLIENT_GUARD_SHA256: 'd735183e8879824f31960ee5dc6b2bbbb258c2903ca08a67e80c1fd775daeb29'
   NIGHTLY_CHIP: >-
     ${{ (github.event_name == 'schedule' &&
     (github.event.schedule == '47 17 * * *' && (vars.KVCLIENT_NIGHTLY_CHIP == 'A5' && 'A2' || 'A5') || vars.KVCLIENT_NIGHTLY_CHIP)) || inputs.chip || 'A2' }}
@@ -428,7 +428,8 @@ jobs:
               for page in pages:
                   for a in page["artifacts"]:
                       m = re.fullmatch(r"(?:evidence-|reservation-)?kvclient-nightly-" + day +
-                                       r"-(\d+)-([0-9a-f]{12})-" + chip + r"-arm64-cp312-(\d+)-try-\d+", a["name"])
+                                       r"-([1-9]\d{0,2})-([0-9a-f]{12}|[0-9a-f]{40})-" + chip +
+                                       r"-arm64-cp312-(\d+)-try-[1-9]\d*(?:-m[0-9a-f]{64})?", a["name"])
                       if not m:
                           continue
                       owner = a["workflow_run"]
@@ -449,7 +450,9 @@ jobs:
               suffix = ".a5" if chip == "a5" else ""
               spec["tag"] = f"kvclient-nightly/{stream}-{day}" + (f"-{n}" if n > 1 else "")
               spec["version"] = f"{env['KVCLIENT_BASE_VERSION']}.dev{day}{n:03d}+develop{suffix}"
-              name = name.replace("kvclient-nightly-", f"kvclient-nightly-{day}-{n}-")
+              # Old workflow retries must still recognize occupied slots after a rollback.
+              reservation = name.replace("kvclient-nightly-", f"kvclient-nightly-{day}-{n}-")
+              name = reservation.replace(spec["source_sha"][:12], spec["source_sha"], 1)
               Path("reservation.json").write_text(json.dumps(spec, indent=2) + "\n")
           value = json.dumps(spec, separators=(",", ":"))
           with open(env["GITHUB_ENV"], "a") as target:
@@ -457,12 +460,14 @@ jobs:
           with open(env["GITHUB_OUTPUT"], "a") as target:
               print("spec=" + value, file=target)
               print("name=" + name + f"-try-{attempt}", file=target)
+              if kind == "nightly":
+                  print("reservation=" + reservation + f"-try-{attempt}", file=target)
           print("BUILD_IDENTITY", value)
       - name: Retain the build reservation even on a subsequent failure
         if: fromJSON(needs.plan.outputs.spec).build_type == 'nightly'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: reservation-${{ steps.identity.outputs.name }}
+          name: reservation-${{ steps.identity.outputs.reservation }}
           path: reservation.json
           if-no-files-found: error
           retention-days: 30
@@ -894,7 +899,8 @@ jobs:
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ steps.identity.outputs.name }}
+          # Bind this run to the manifest independently of editable Release text.
+          name: ${{ steps.identity.outputs.name }}${{ fromJSON(needs.plan.outputs.spec).build_type == 'nightly' && format('-m{0}', steps.seal.outputs.manifest) || '' }}
           path: out/
           retention-days: 7
           if-no-files-found: error
@@ -1004,7 +1010,10 @@ jobs:
                   spec["workflow_sha"] == sha == env["GITHUB_SHA"], "Untrusted release identity")
           artifact = f"{root}/actions/artifacts/{aid}"
           info = api(artifact)
-          require(info["workflow_run"]["id"] == run and info["workflow_run"]["head_sha"] == sha and
+          expected_name = (f"kvclient-nightly-{day}-{n}-{spec['source_sha']}-{chip.lower()}-arm64-cp312-"
+                           f"{run}-try-{spec['run_attempt']}-m{env['MANIFEST']}")
+          require(info["id"] == aid and info["name"] == expected_name and
+                  info["workflow_run"]["id"] == run and info["workflow_run"]["head_sha"] == sha and
                   not info["expired"], "Wrong or expired artifact")
           archive = api(artifact + "/zip", raw=True)
           require(digest(archive) == env["DIGEST"].removeprefix("sha256:"), "Artifact digest mismatch")
