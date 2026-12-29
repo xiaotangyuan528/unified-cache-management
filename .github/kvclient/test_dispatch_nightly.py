@@ -171,8 +171,9 @@ class DispatchTests(unittest.TestCase):
         result = d.dispatch(self.api)
         self.assertEqual(result["status"], "ready")
         self.assertEqual(self.calls[0], ("GET", "", None))
-        self.assertEqual(result["github_cron_chip"], "A5")
-        self.assertEqual(result["github_cron_other_chip"], "A2")
+        self.assertEqual(result["github_cron_chip"], "10-wheel")
+        self.assertIsNone(result["github_cron_other_chip"])
+        self.assertEqual(len(result["build_targets"]), 10)
         self.assertEqual(result["chip"], "A5")
         self.assertTrue(result["github_cron_fallback"])
         self.assertIn("2026-12-23T16%3A00%3A00Z", self.calls[-1][1])
@@ -213,11 +214,11 @@ class DispatchTests(unittest.TestCase):
     def test_legacy_workflow_rejects_a2_before_post(self):
         content = self.responses["/contents/" + d.FILE]
         source = base64.b64decode(content["content"])
-        marker = b"KVCLIENT_DISPATCH_API: '2'"
+        marker = b"KVCLIENT_DISPATCH_API: '3'"
         self.assertIn(marker, source)
         for data, legacy in (
-            (source.replace(marker, b""), True),
-            (source.replace(marker, b"# " + marker), True),
+            (source.replace(marker, b"kv_ns_size_tool"), True),
+            (source.replace(marker, b"# " + marker), False),
             (source.replace(marker, b"KVCLIENT_DISPATCH_API: '1'"), True),
             (source + b"\n  " + marker, False),
             (source.replace(b"daily_date:", b"# daily_date:"), False),
@@ -448,11 +449,26 @@ class DispatchTests(unittest.TestCase):
             ("", "fork", False),
             (d.WORKFLOW, "state", "disabled_manually"),
             ("/actions/variables/KVCLIENT_NIGHTLY_PUBLISH", "value", "false"),
-            ("/actions/variables/KVCLIENT_NIGHTLY_CHIP", "value", "both"),
             ("/contents/" + d.FILE, "content", ""),
             (d.WORKFLOW + "/runs", "total_count", 1),
         ):
             with patch.dict(self.responses[path], {key: value}):
+                with self.assertRaises(d.CheckError):
+                    d.dispatch(self.api, run=True)
+        self.assertEqual(self.posts(), [])
+
+    def test_v2_chip_and_v3_matrix_selection(self):
+        source = self.responses["/contents/" + d.FILE]
+        original = base64.b64decode(source["content"])
+        with patch.dict(
+            self.responses["/actions/variables/KVCLIENT_NIGHTLY_CHIP"],
+            {"value": "both"},
+        ):
+            self.assertEqual(len(d.dispatch(self.api)["build_targets"]), 10)
+            v2 = original.replace(
+                b"KVCLIENT_DISPATCH_API: '3'", b"KVCLIENT_DISPATCH_API: '2'"
+            )
+            with patch.dict(source, {"content": base64.b64encode(v2).decode()}):
                 with self.assertRaises(d.CheckError):
                     d.dispatch(self.api, run=True)
         self.assertEqual(self.posts(), [])

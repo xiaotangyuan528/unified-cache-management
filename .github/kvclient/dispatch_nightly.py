@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check or request one chip's Beijing-day Nightly (Python 3.9+).
+"""Check one chip or request the joint Beijing-day Nightly (Python 3.9+).
 
     python3 .github/kvclient/dispatch_nightly.py --status --chip A2 --date 20261229
     python3 .github/kvclient/dispatch_nightly.py --check --chip A2
@@ -18,18 +18,16 @@ run_attempt identifies the actual build, published_attempt the verified publish.
 A manifest receipt binds the digest to Actions. Legacy receipts require extra
 care comparing the downloaded manifest, Release and original Run identity.
 
-This standalone file installs no scheduler. Invoke separately for each chip.
+This standalone file installs no scheduler. One invocation covers all ten targets on v3.
 Use an injected GH_TOKEN / GITHUB_TOKEN, GitHub CLI, or an existing Git
 credential for the fork owner. Limit the token to this fork, Actions write,
 Contents read and Variables read. A check makes GET requests only. It cannot
 prove POST access. Exit 0 means ready, already covered, or accepted by GitHub,
 not successful publication. On an uncertain POST, inspect Actions before retrying.
 
-GitHub schedules the primary KVCLIENT_NIGHTLY_CHIP at 02:00 Asia/Shanghai and
-the other chip at 01:47. Schedules may be delayed. Set KVCLIENT_NIGHTLY_TRIGGER
-to external only after both external jobs are verified. It disables both crons.
-Unset it to restore them. Each chip has one pending slot. A newer request can
-replace a queued one. Check the receipt before retrying. Leave daily_date empty
+GitHub schedules the full matrix at 02:00 Asia/Shanghai. Schedules may
+be delayed. Set KVCLIENT_NIGHTLY_TRIGGER to external only after verifying
+the external job. Unset it to restore GitHub scheduling. Leave daily_date empty
 in the GitHub UI only for an intentional, separately numbered rebuild.
 """
 
@@ -54,6 +52,45 @@ API = f"https://api.github.com/repos/{REPO}"
 WEB = f"https://github.com/{REPO}"
 BEIJING = timezone(timedelta(hours=8))
 BASE_VERSION = "0.1.0"
+BATCH = "10-wheel"
+BATCH_TAG = "kvclient-nightly/daily-develop-"
+# One inventory used by the matrix, publisher and standalone daily dispatcher.
+# backend, platform passed to setup.py, Python ABI, manylinux floor
+PROFILES = {
+    "A2": ("cann-a2", "ascend", "cp312", "2_34"),
+    "A3": ("cann-a3", "ascend-a3", "cp312", "2_34"),
+    "A5": ("cann-a5", "ascend-a5", "cp312", "2_34"),
+    "CU130": ("cuda-cu130", "cuda", "cp312", "2_28"),
+    "CU132": ("cuda-cu132", "cuda", "cp314", "2_28"),
+}
+ARCHES = {"arm64": "aarch64", "amd64": "x86_64"}
+
+
+def targets(version):
+    """All ten public file identities, independent of the order of completion."""
+    result = {}
+    for chip, (backend, runtime, abi, floor) in PROFILES.items():
+        for architecture, machine in ARCHES.items():
+            key = f"{chip.lower()}-{architecture}-{abi}"
+            platform = f"manylinux_{floor}_{machine}"
+            distribution = f"uc-manager-kvclient-fake-{backend}"
+            result[key] = dict(
+                target=key,
+                chip=chip,
+                architecture=architecture,
+                runtime=runtime,
+                distribution=distribution,
+                python_abi=abi,
+                platform=platform,
+                filename=f"{distribution.replace('-', '_')}-{version}-{abi}-{abi}-{platform}.whl",
+            )
+    return result
+
+
+def batch_run(row):
+    return row.get("display_title") == title(row["event"], BATCH)
+
+
 RECOVERY = (
     "Retry the original publish job or dispatch a manual rebuild with daily_date empty."
 )
@@ -195,7 +232,9 @@ def check_owner(row, day, chip):
         or row.get("path") != FILE
         or row.get("head_branch") != REF
         or row.get("event") not in ("schedule", "workflow_dispatch")
-        or row.get("display_title") != title(row["event"], chip)
+        or (
+            row.get("display_title") != title(row["event"], chip) and not batch_run(row)
+        )
         or not re.fullmatch("[0-9a-f]{40}", row.get("head_sha") or "")
         or (row.get("repository") or {}).get("full_name") != REPO
         or (row.get("head_repository") or {}).get("full_name") != REPO
@@ -203,11 +242,16 @@ def check_owner(row, day, chip):
         raise CheckError("Unexpected Nightly run source, target or business day")
 
 
-def check_assets(assets, tag, filename):
+def check_assets(assets, tag, filenames):
     """Check only the public index. The daily consumer verifies the downloaded bytes."""
-    limits = {"wheel-result.json": 65536, "SHA256SUMS": 65536, filename: 128 * 1024**2}
+    limits = (
+        {"release-manifest.json": 65536}
+        if tag.startswith(BATCH_TAG)
+        else {"wheel-result.json": 65536, "SHA256SUMS": 65536}
+    )
+    limits.update({name: 128 * 1024**2 for name in filenames})
     if not isinstance(assets, list) or len(assets) != len(limits):
-        raise CheckError("Expected three public assets")
+        raise CheckError(f"Expected {len(limits)} public assets")
     seen = set()
     for asset in assets:
         name = asset["name"]
@@ -239,7 +283,7 @@ def check_assets(assets, tag, filename):
             raise CheckError("Unexpected public asset URL")
 
 
-def _release_record(release, run, version, sequence):
+def _release_record(release, run, version, sequence, chip, filenames):
     """Match the public index to release fields. The Actions record is checked separately."""
     lines = release["body"].splitlines()
 
@@ -255,11 +299,29 @@ def _release_record(release, run, version, sequence):
         r"https://github\.com/ModelEngine-Group/unified-cache-management/commit/([0-9a-f]{40})",
     )
     manifest = field("Manifest SHA256", "([0-9a-f]{64})")
+    digests = {a["name"]: a["digest"][7:] for a in release["assets"]}
+    joint = batch_run(run)
+    index = "release-manifest.json" if joint else "wheel-result.json"
+    if digests[index] != manifest:
+        raise CheckError("Published asset and release digest disagree")
+    extra = {}
+    if joint:
+        extra["release_sha256"] = manifest
+        name = filenames[chip.lower() + "-arm64-cp312"]
+        return dict(
+            **run_info(run["id"]),
+            tag=release["tag_name"],
+            release_id=release["id"],
+            sequence=sequence,
+            version=version,
+            workflow_sha=run["head_sha"],
+            source_sha=source,
+            wheel_sha256=digests[name],
+            **extra,
+        )
     wheel = field("Wheel SHA256", "([0-9a-f]{64})")
-    for asset in release["assets"]:
-        wanted = manifest if asset["name"] == "wheel-result.json" else wheel
-        if asset["name"] != "SHA256SUMS" and asset["digest"] != "sha256:" + wanted:
-            raise CheckError("Published asset and release digest disagree")
+    if digests[filenames[chip]] != wheel:
+        raise CheckError("Published asset and release digest disagree")
     return dict(
         **run_info(run["id"]),
         tag=release["tag_name"],
@@ -289,12 +351,14 @@ def check_release(api, release, day, chip, sequence, *, details=False):
         or release["prerelease"] is not True
     ):
         raise CheckError("Expected a public prerelease")
-    version = _version(day, chip, sequence)
-    check_assets(
-        release["assets"],
-        tag,
-        f"uc_manager_kvclient_fake-{version}-cp312-cp312-linux_aarch64.whl",
+    joint = tag.startswith(BATCH_TAG)
+    version = _version(day, "A2" if joint else chip, sequence)
+    filenames = (
+        {k: spec["filename"] for k, spec in targets(version).items()}
+        if joint
+        else {chip: f"uc_manager_kvclient_fake-{version}-cp312-cp312-linux_aarch64.whl"}
     )
+    check_assets(release["assets"], tag, filenames.values())
 
     # The body locates the run. Verify its identity against both immutable SHAs.
     lines = release["body"].splitlines()
@@ -312,7 +376,8 @@ def check_release(api, release, day, chip, sequence, *, details=False):
     sha = row["head_sha"]
     ref = api("/git/ref/tags/" + tag)
     if (
-        row["id"] != rid
+        joint != batch_run(row)
+        or row["id"] != rid
         or release["target_commitish"] != sha
         or [s for s in lines if s.startswith("Workflow:")] != [f"Workflow: {sha}"]
         or ref["ref"] != "refs/tags/" + tag
@@ -320,7 +385,7 @@ def check_release(api, release, day, chip, sequence, *, details=False):
         or ref["object"]["sha"] != sha
     ):
         raise CheckError("Release, tag and original workflow do not match")
-    receipt = _release_record(release, row, version, sequence)
+    receipt = _release_record(release, row, version, sequence, chip, filenames)
     if details:
         return receipt, row
     if row["status"] in IN_FLIGHT:
@@ -333,10 +398,11 @@ def check_release(api, release, day, chip, sequence, *, details=False):
 def public_status(api, releases, day, chip, *, details=False):
     """Use the same highest canonical sequence in preflight, plan and publication."""
     stream = "a5-develop" if chip == "A5" else "develop"
-    prefix = f"kvclient-nightly/{stream}-{day}"
+    legacy = f"kvclient-nightly/{stream}-{day}"
     public = {}
     for release in releases:
         tag = release["tag_name"]
+        prefix = BATCH_TAG + day if tag.startswith(BATCH_TAG) else legacy
         if release["draft"] is True or not tag.startswith(prefix):
             continue
         suffix = tag[len(prefix) :]
@@ -348,6 +414,8 @@ def public_status(api, releases, day, chip, *, details=False):
         public[sequence] = release
     if not public:
         return None
+    if len({r["tag_name"].startswith(BATCH_TAG) for r in public.values()}) > 1:
+        raise CheckError("Mixed single-chip and joint publications on one day")
     highest = max(public)
     try:
         return check_release(api, public[highest], day, chip, highest, details=details)
@@ -371,21 +439,22 @@ def workflow_duplicate(api, releases, day, chip, run):
 _ARTIFACT = re.compile(
     r"(?P<kind>reservation-|evidence-)?kvclient-nightly-(?P<day>[0-9]{8})-"
     r"(?P<seq>[1-9][0-9]{0,2})-(?P<source>[0-9a-f]{12}|[0-9a-f]{40})-"
-    r"(?P<chip>a2|a5)-arm64-cp312-(?P<id>[1-9][0-9]*)-try-(?P<attempt>[1-9][0-9]*)"
+    r"(?P<target>(?:a2|a3|a5|cu130|cu132)-(?:arm64|amd64)-cp31[24])-(?P<id>[1-9][0-9]*)-try-(?P<attempt>[1-9][0-9]*)"
     r"(?:-m(?P<manifest>[0-9a-f]{64}))?"
 )
 
 
-def _attempts(api, row, day, chip):
+def _attempts(items, row, day, target):
     """One number per actual build. Retrying just publish reuses the original one."""
     rid = row["id"]
     records, ids = {}, set()
-    for item in pages(api, f"/actions/runs/{rid}/artifacts", "artifacts"):
+    allowed = set(targets("")) if batch_run(row) else {target}
+    for item in items:
         m = _ARTIFACT.fullmatch(item["name"])
         owner = item["workflow_run"]
         if (
             not m
-            or m["chip"] != chip.lower()
+            or m["target"] not in allowed
             or m["day"] != day
             or int(m["id"]) != rid
             or owner["id"] != rid
@@ -398,6 +467,8 @@ def _attempts(api, row, day, chip):
         ):
             raise CheckError("Unexpected or expired Nightly artifact")
         ids.add(item["id"])
+        if m["target"] != target:
+            continue
         attempt, seq, source = int(m["attempt"]), int(m["seq"]), m["source"]
         kind = m["kind"] or "product"
         record = records.setdefault(attempt, {"sequence": seq, "prefix": source[:12]})
@@ -419,7 +490,11 @@ def _attempts(api, row, day, chip):
         elif kind == "reservation-":
             record["reserved_at"] = item.get("created_at")
     seqs = [records[i]["sequence"] for i in sorted(records)]
-    if seqs != sorted(set(seqs)):
+    if batch_run(row):
+        # Rerunning failed matrix jobs keeps the plan and its common sequence.
+        if seqs != sorted(seqs):
+            raise CheckError("Decreasing Nightly build numbers")
+    elif seqs != sorted(set(seqs)):
         raise CheckError("Non-increasing Nightly build numbers")
     return records
 
@@ -428,16 +503,24 @@ def _phase(api, row):
     """Read jobs only for failures, retries and successful runs without a product."""
     path = f"/actions/runs/{row['id']}/attempts/{row['run_attempt']}/jobs"
     jobs = {j["name"]: j for j in pages(api, path, "jobs")}
+    builds = [
+        j["conclusion"]
+        for k, j in jobs.items()
+        if re.fullmatch(r"build(?: \([a-zA-Z0-9_-]*\))?", k)
+    ]
     publish = jobs.get("publish", {})
     readback = [
         s["conclusion"]
         for s in publish.get("steps", [])
-        if s["name"].startswith("Read all three published assets")
+        if s["name"].startswith(
+            ("Read all three published assets", "Read all published assets")
+        )
     ]
     if row["conclusion"] == "success":
         if (
             jobs.get("plan", {}).get("conclusion") == "success"
-            and jobs.get("build", {}).get("conclusion") == "skipped"
+            and builds
+            and all(b == "skipped" for b in builds)
             and publish.get("conclusion") == "skipped"
         ):
             return "duplicate"
@@ -445,6 +528,8 @@ def _phase(api, row):
             return "published"
         raise CheckError("Successful retry lacks verified publication")
     for name in ("inventory", "plan", "build", "publish", "retry-guard"):
+        if name == "build" and any(b not in ("success", "skipped") for b in builds):
+            return "build"
         job = jobs.get(name)
         if job and job["conclusion"] not in ("success", "skipped"):
             if name == "publish" and any(
@@ -472,7 +557,10 @@ def _run_record(api, row, day, chip):
         )
     else:
         raise CheckError("Unknown Nightly run status")
-    attempts = _attempts(api, row, day, chip)
+    items = list(pages(api, f"/actions/runs/{rid}/artifacts", "artifacts"))
+    selected = chip.lower() + "-arm64-cp312"
+    attempts = _attempts(items, row, day, selected)
+    evidence = {}
     record = attempts.get(attempt)
     phase = "build" if record else "pending"
     if status == "success":
@@ -484,6 +572,22 @@ def _run_record(api, row, day, chip):
             if phase != "published" or not attempts:
                 raise CheckError("Cannot bind retry to its build")
             record = attempts[max(attempts)]
+        if batch_run(row):
+            for target in targets(""):
+                peers = _attempts(items, row, day, target)
+                peer = peers[max(peers)] if peers else {}
+                if (
+                    not peer.get("product")
+                    or not peer.get("manifest")
+                    or peer["sequence"] != record["sequence"]
+                    or peer["source"] != record.get("source")
+                ):
+                    raise CheckError(f"Missing or mismatched Nightly product: {target}")
+                evidence[target] = dict(
+                    artifact_id=peer["product"],
+                    run_attempt=max(peers),
+                    manifest_sha256=peer["manifest"],
+                )
         if "product" not in record:
             raise CheckError("Missing product for successful Nightly")
         phase = "published"
@@ -511,7 +615,8 @@ def _run_record(api, row, day, chip):
         conclusion=row["conclusion"],
         workflow_sha=row["head_sha"],
         sequence=n,
-        version=_version(day, chip, n) if n else None,
+        version=_version(day, "A2" if batch_run(row) else chip, n) if n else None,
+        **({"products": evidence} if evidence else {}),
         source_sha=source if len(source) == 40 else None,
         source_prefix=source[:12] or None,
         attempt=attempt,
@@ -522,6 +627,14 @@ def _run_record(api, row, day, chip):
 
 
 def _bind_public(build, receipt):
+    if "release_sha256" in receipt:
+        if not build.get("products") or not build.get("manifest_sha256"):
+            raise CheckError("Incomplete matrix build evidence")
+        receipt = dict(
+            receipt,
+            artifact_id=build["artifact_id"],
+            manifest_sha256=build["manifest_sha256"],
+        )
     if (
         not build["source_prefix"]
         or not receipt["source_sha"].startswith(build["source_prefix"])
@@ -561,14 +674,14 @@ def _snapshot(api, chip, day):
     ):
         if row["event"] not in ("schedule", "workflow_dispatch"):
             continue
-        if row["display_title"] != title(row["event"], chip):
+        if not batch_run(row) and row["display_title"] != title(row["event"], chip):
             if row["display_title"] == title(
                 row["event"], "A2" if chip == "A5" else "A5"
             ) or (
                 row["display_title"]
                 in {
                     f"KV Client {c} FAKE / {mode} / {REF}"
-                    for c in ("A2", "A5")
+                    for c in ("A2", "A5", "all")
                     for mode in ("cron-disabled", "preview", "pr-head")
                 }
             ):
@@ -676,6 +789,7 @@ def dispatch(api, *, run=False, chip="A5", day=None):
     source = base64.b64decode(api(f"/contents/{FILE}?ref={sha}")["content"])
     active = [s.strip() for s in source.splitlines() if not s.lstrip().startswith(b"#")]
     markers = [s for s in active if s.startswith(b"KVCLIENT_DISPATCH_API:")]
+    joint = markers == [b"KVCLIENT_DISPATCH_API: '3'"]
     dual = markers == [b"KVCLIENT_DISPATCH_API: '2'"]
     legacy = (not markers and any(b"kv_ns_size_tool" in s for s in active)) or (
         markers == [b"KVCLIENT_DISPATCH_API: '1'"]
@@ -683,7 +797,7 @@ def dispatch(api, *, run=False, chip="A5", day=None):
     if not (
         b"daily_date:" in active
         and any(b"vars.KVCLIENT_NIGHTLY_TRIGGER" in s for s in active)
-        and (dual or (chip == "A5" and legacy))
+        and (joint or dual or (chip == "A5" and legacy))
     ):
         raise CheckError(
             f"Deploy the workflow supporting {chip} daily dispatch to develop first"
@@ -696,10 +810,14 @@ def dispatch(api, *, run=False, chip="A5", day=None):
     if mode not in ("", "external"):
         raise CheckError("KVCLIENT_NIGHTLY_TRIGGER must be unset or external")
     fallback_chip = (
-        api("/actions/variables/KVCLIENT_NIGHTLY_CHIP", optional=True).get("value")
-        or "A2"
+        BATCH
+        if joint
+        else (
+            api("/actions/variables/KVCLIENT_NIGHTLY_CHIP", optional=True).get("value")
+            or "A2"
+        )
     )
-    if fallback_chip not in ("A2", "A5"):
+    if not joint and fallback_chip not in ("A2", "A5"):
         raise CheckError("KVCLIENT_NIGHTLY_CHIP must be A2 or A5")
     start = now()
     if day is not None and day != start.strftime("%Y%m%d"):
@@ -714,6 +832,7 @@ def dispatch(api, *, run=False, chip="A5", day=None):
         chip=chip,
         business_date=day,
         github_cron_fallback=not mode,
+        build_targets=list(targets("")) if joint else [chip],
         github_cron_chip=fallback_chip if not mode else None,
         github_cron_other_chip=(
             ("A5" if fallback_chip == "A2" else "A2") if dual and not mode else None

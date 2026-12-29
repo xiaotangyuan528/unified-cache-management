@@ -1,6 +1,9 @@
 """Exercise the actual workflow's planning, numbering and publish checks offline."""
 
 import base64
+import shutil
+import urllib.parse
+import http.client
 import hashlib
 import io
 import json
@@ -15,7 +18,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml
-from test_dispatch_nightly import d, public_fixture
+from test_dispatch_nightly import d, owner_run
+import prepare_runtime as selector
+
+HERE = Path(__file__).resolve().parent
+SELECTOR = HERE.parents[1] / selector.SELECTOR
+SDK_CMAKE = SELECTOR.read_text().encode()
 
 FILE = ".github/workflows/kvclient-wheel.yml"
 SOURCE = (Path(__file__).resolve().parents[2] / FILE).read_text(encoding="utf8")
@@ -42,7 +50,15 @@ class WorkflowTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(tmp.name)
+        os.chdir(Path(tmp.name).resolve())
+        shutil.copytree(
+            HERE,
+            Path("control/.github/kvclient"),
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        self.writes = []
+        self.assets, self.blobs = [], {}
+        self.break_at = None
         self.data = {"repository": {"default_branch": "develop"}}
         self.env = dict(
             WORKFLOW["env"],
@@ -56,7 +72,7 @@ class WorkflowTests(unittest.TestCase):
             GITHUB_RUN_ATTEMPT="1",
             GITHUB_OUTPUT="outputs",
             GITHUB_ENV="env",
-            PRIMARY_CHIP="A5",
+            GH_TOKEN="offline",
             NIGHTLY_TRIGGER="",
             ENABLED="true",
             DEFAULT_BRANCH="develop",
@@ -66,6 +82,9 @@ class WorkflowTests(unittest.TestCase):
         )
         self.run = dict(created_at="2026-12-27T17:47:00Z")
         self.rows = {
+            f"repos/{UPSTREAM}/contents/{selector.SELECTOR}?ref={SDK}": {
+                "content": base64.b64encode(SDK_CMAKE).decode()
+            },
             HELPER_KEY: {"content": base64.b64encode(HELPER).decode()},
             "actions/runs/42": self.run,
             "actions/artifacts?per_page=100": [{"artifacts": []}],
@@ -73,32 +92,55 @@ class WorkflowTests(unittest.TestCase):
             "releases?per_page=100": [[]],
             f"repos/{UPSTREAM}/branches/develop": {"commit": {"sha": SDK}},
         }
-        self.schedule("A5", "47 17 * * *", "A2")
+        self.schedule()
 
-    def schedule(self, primary, cron, chip):
+    def schedule(self, cron="0 18 * * *"):
         self.data.pop("inputs", None)
         self.env["GITHUB_EVENT_NAME"] = "schedule"
         self.data["schedule"] = cron
-        self.env.update(PRIMARY_CHIP=primary, NIGHTLY_CHIP=chip)
-        self.run["display_title"] = f"KV Client {chip} FAKE / schedule / develop"
+        self.run["display_title"] = "KV Client 10-wheel FAKE / schedule / develop"
 
     def dispatch(self, chip, day=DAY, target="nightly"):
         self.data.pop("schedule", None)
         self.env["ONCE_DAILY"] = "true" if day else "false"
         self.data["inputs"] = dict(target=target, chip=chip, daily_date=day)
         self.env.update(GITHUB_EVENT_NAME="workflow_dispatch", NIGHTLY_CHIP=chip)
-        self.run["display_title"] = f"KV Client {chip} FAKE / {target} / develop"
+        self.run["display_title"] = f"KV Client 10-wheel FAKE / {target} / develop"
 
     def gh(self, args, **kwargs):
         self.assertEqual(args[:2], ["gh", "api"])
-        if "-X" in args:
-            self.assertEqual(args[args.index("-X") + 1], "GET")
         (path,) = [s for s in args if s.startswith("repos/")]
-        row = self.rows[path.removeprefix(f"repos/{REPO}/")]
+        key = path.removeprefix(f"repos/{REPO}/")
+        method = args[args.index("-X") + 1] if "-X" in args else "GET"
+        if method != "GET":
+            payload = json.loads(kwargs["input"])
+            self.assertEqual(payload["make_latest"], "false")
+            self.assertTrue(payload["prerelease"])
+            self.writes.append((method, key))
+            if method == "POST":
+                self.assertEqual(key, "releases")
+                self.assertTrue(payload["draft"])
+                self.release = dict(
+                    payload, id=77, html_url=d.WEB + "/releases/77", assets=self.assets
+                )
+                self.rows["releases/77"] = self.release
+                self.rows["releases/77/assets?per_page=100"] = [self.assets]
+                self.rows["releases?per_page=100"][0].append(self.release)
+            else:
+                self.assertEqual((method, key), ("PATCH", "releases/77"))
+                self.assertEqual(len(self.assets), 11)
+                self.assertIs(payload["draft"], False)
+                self.release.update(payload)
+                tag = self.release["tag_name"]
+                self.rows["git/ref/tags/" + tag] = dict(
+                    ref="refs/tags/" + tag, object=dict(type="commit", sha=SHA)
+                )
+            return json.dumps(self.release).encode()
+        row = self.rows[key]
         return row if isinstance(row, bytes) else json.dumps(row).encode()
 
     def step(self, job, index=0, **extra):
-        body = JOBS[job]["steps"][index]["run"]
+        body = [s["run"] for s in JOBS[job]["steps"] if "run" in s][index]
         Path("event").write_text(json.dumps(self.data))
         Path("outputs").write_text("")
         with (
@@ -106,7 +148,7 @@ class WorkflowTests(unittest.TestCase):
             patch.object(subprocess, "check_output", side_effect=self.gh),
             patch(
                 "http.client.HTTPSConnection",
-                side_effect=AssertionError("Unexpected upload"),
+                side_effect=self.connection,
             ),
             redirect_stdout(io.StringIO()) as logs,
         ):
@@ -120,11 +162,49 @@ class WorkflowTests(unittest.TestCase):
             line.split("=", 1) for line in Path("outputs").read_text().splitlines()
         )
 
-    def public(self, chip, n):
-        release, owner, ref = public_fixture(chip, n, DAY, SHA)
-        self.rows[f"actions/runs/{n}"] = owner
-        self.rows["git/ref/tags/" + release["tag_name"]] = ref
-        return release
+    def connection(self, host, timeout):
+        self.assertEqual(host, "uploads.github.com")
+        state = self
+
+        class Fake:
+            def request(self, method, path, body, headers):
+                url = urllib.parse.urlsplit(path)
+                state.assertEqual(
+                    (method, url.path),
+                    ("POST", "/repos/" + REPO + "/releases/77/assets"),
+                )
+                state.assertEqual(headers["Content-Length"], str(len(body)))
+                name = urllib.parse.parse_qs(url.query)["name"][0]
+                state.assertNotIn(name, state.blobs)
+                if name.endswith(".whl"):
+                    state.assertIn("%2B", path)
+                if state.break_at == len(state.assets):
+                    raise TimeoutError("simulated timeout")
+                self.asset = dict(
+                    name=name,
+                    id=900 + len(state.assets),
+                    size=len(body),
+                    digest="sha256:" + digest(body),
+                    state="uploaded",
+                    browser_download_url=d.WEB
+                    + "/releases/download/"
+                    + urllib.parse.quote(state.release["tag_name"], safe="")
+                    + "/"
+                    + urllib.parse.quote(name),
+                )
+                state.writes.append(("upload", name))
+                state.assets.append(self.asset)
+                state.blobs[name] = body
+
+            def getresponse(self):
+                response = io.BytesIO(json.dumps(self.asset).encode())
+                response.status = 201
+                return response
+
+            def close(self):
+                pass
+
+        return Fake()
 
     def inventory(self, releases, tags=()):
         self.rows["releases?per_page=100"] = [releases]
@@ -132,55 +212,67 @@ class WorkflowTests(unittest.TestCase):
         values = self.step("inventory")
         self.env.update(SLOTS=values["slots"], PUBLISHED=values["published"])
 
-    def build(self, plan, attempt="1"):
-        return json.loads(
-            self.step(
-                "build",
-                SPEC=plan["spec"],
-                ARTIFACT_NAME=plan["name"],
-                OCCUPIED=plan.get("occupied", ""),
-                GITHUB_RUN_ATTEMPT=attempt,
-            )["spec"]
+    def build(self, plan, attempt="1", index=0):
+        target = json.loads(plan["matrix"])["include"][index]
+        return self.step(
+            "build",
+            SPEC=json.dumps(target["spec"]),
+            ARTIFACT_NAME=target["name"],
+            GITHUB_RUN_ATTEMPT=attempt,
         )
 
     def test_schedule_and_permissions(self):
-        self.assertEqual(
-            WORKFLOW["on"]["schedule"],
-            [{"cron": "0 18 * * *"}, {"cron": "47 17 * * *"}],
-        )
-        inputs = WORKFLOW["on"]["workflow_dispatch"]["inputs"]
-        self.assertEqual(inputs["chip"]["options"], ["A2", "A5"])
-        self.assertEqual(inputs["daily_date"]["default"], "")
-        for marker in ("daily_date:", "KVCLIENT_NIGHTLY_TRIGGER", "kv_ns_size_tool"):
-            self.assertIn(marker, SOURCE)  # Installed 1dc3d576 A5 client
-        lock = WORKFLOW["concurrency"]
-        self.assertEqual(lock["cancel-in-progress"], "false")
-        self.assertIn("format('nightly-{0}',", lock["group"])
-        self.assertIn("github.run_id", lock["group"])
-        expression = WORKFLOW["env"]["NIGHTLY_CHIP"][3:-2].strip()
-        self.assertIn(expression, lock["group"])
-        self.assertIn(expression.removesuffix(" 'A2'"), WORKFLOW["run-name"])
-        self.assertIn("cron-disabled", WORKFLOW["run-name"])
+        self.assertEqual(WORKFLOW["on"]["schedule"], [{"cron": "0 18 * * *"}])
+        self.assertEqual(WORKFLOW["concurrency"]["queue"], "max")
+        self.assertEqual(WORKFLOW["concurrency"]["cancel-in-progress"], "false")
+        self.assertIn("nightly-matrix", WORKFLOW["concurrency"]["group"])
+        self.assertIn("!cancelled()", JOBS["build"]["if"])
+        self.assertEqual(JOBS["build"]["strategy"]["fail-fast"], "false")
         self.assertEqual(WORKFLOW["env"]["KVCLIENT_GUARD_SHA256"], digest(HELPER))
-        self.assertEqual(WORKFLOW["env"]["KVCLIENT_BASE_VERSION"], d.BASE_VERSION)
-        self.assertEqual(d.BASE_VERSION, "0.1.0")
-        for name in ("inventory", "plan"):
-            self.assertIn(
-                "vars.KVCLIENT_NIGHTLY_TRIGGER != 'external'", JOBS[name]["if"]
-            )
+        for job in ("build", "plan"):
+            self.assertNotIn("write", JOBS[job]["permissions"].values())
+        for job in ("inventory", "publish"):
+            for token in (
+                "github.event.repository.default_branch",
+                "inputs.target == 'nightly'",
+                "github.repository == ",
+            ):
+                self.assertIn(token, JOBS[job]["if"])
+        self.assertIn("needs.build.result == 'success'", JOBS["publish"]["if"])
         self.assertIn("vars.KVCLIENT_NIGHTLY_PUBLISH == 'true'", JOBS["publish"]["if"])
-        self.assertNotIn("run_attempt", JOBS["publish"]["if"])
         self.assertEqual(JOBS["retry-guard"]["permissions"], {})
         self.assertIn("needs.publish.result == 'skipped'", JOBS["retry-guard"]["if"])
-        self.assertEqual(JOBS["build"]["permissions"]["contents"], "read")
+
+    def test_runtime_mapping_is_exact_and_reversible(self):
+        planned, updated, patch_bytes = selector.resolve(SDK_CMAKE)
+        self.assertEqual(
+            updated.replace(selector.AFTER.encode(), selector.BEFORE.encode()),
+            SDK_CMAKE,
+        )
+        self.assertEqual(planned["patch_sha256"], digest(patch_bytes))
+        self.assertIsNone(selector.resolve(updated)[0]["patch_sha256"])
+        src = Path("sdk") / selector.SELECTOR
+        src.parent.mkdir(parents=True)
+        src.write_bytes(SDK_CMAKE)
+        Path("audit").mkdir()
+        with self.assertRaises(ValueError):
+            selector.prepare(Path("sdk"), Path("audit"), {})
+        self.assertEqual(src.read_bytes(), SDK_CMAKE)
+        with redirect_stdout(io.StringIO()):
+            selector.prepare(Path("sdk"), Path("audit"), planned)
+        self.assertEqual(src.read_bytes(), updated)
+        self.assertEqual(Path("audit/kv-runtime.patch").read_bytes(), patch_bytes)
+        with self.assertRaises(ValueError):
+            selector.resolve(SDK_CMAKE + b"\n# upstream drift")
 
     def test_only_the_verified_wheel_can_reach_pip(self):
-        script, = (step["run"] for step in JOBS["build"]["steps"]
-                   if "CHECK_WHEEL" in step.get("run", ""))
+        script = (HERE / "native.sh").read_text()
         before, after = script.split("\nCHECK_WHEEL\n")
         self.assertNotIn("-m pip install", before)
-        self.assertIn('"${wheels[0]}"', after.split("-m pip install", 1)[1].splitlines()[0])
-        code = before.split('"${wheels[0]}" <<\'CHECK_WHEEL\'\n', 1)[1]
+        self.assertIn(
+            '"${wheels[0]}"', after.split("-m pip install", 1)[1].splitlines()[0]
+        )
+        code = before.split("\"${wheels[0]}\" <<'CHECK_WHEEL'\n", 1)[1]
         wheel = Path("candidate.whl")
         wheel.write_bytes(b"original")
         Path("wheel-result.json").write_text(
@@ -195,421 +287,345 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "filename"):
                 exec(code, {})
 
-    def test_both_crons_and_numbering(self):
-        self.inventory([dict(tag_name=A2 + "-2", draft=True)], [A5 + "-8"])
-        for primary, secondary in (("A2", "A5"), ("A5", "A2")):
-            for cron, chip in (("0 18 * * *", primary), ("47 17 * * *", secondary)):
-                self.schedule(primary, cron, chip)
-                spec = self.build(self.step("plan"))
+    def test_single_matrix_for_all_entry_points(self):
+        plan = self.step("plan")
+        jobs = json.loads(plan["matrix"])["include"]
+        self.assertEqual(len(jobs), 10)
+        self.assertEqual(len({j["image"] for j in jobs}), 10)
+        self.assertEqual(
+            {j["target"] for j in jobs},
+            {
+                f"{chip}-{arch}-cp{314 if chip=='cu132' else 312}"
+                for arch in ("amd64", "arm64")
+                for chip in ("a2", "a3", "a5", "cu130", "cu132")
+            },
+        )
+        self.assertEqual({j["spec"]["source_sha"] for j in jobs}, {SDK})
+        self.assertEqual(
+            {j["spec"]["version"] for j in jobs}, {"0.1.0.dev" + DAY + "001+develop"}
+        )
+        for job in jobs:
+            spec = job["spec"]
+            self.assertEqual(
+                job["runner"].endswith("-arm"), spec["architecture"] == "arm64"
+            )
+            self.assertEqual(spec["providers"], dict(compiled=["FAKE"], validated=[]))
+            if spec["chip"].startswith("A"):
+                self.assertIs(spec["kv_client_register_pin"], spec["chip"] != "A5")
+                self.assertIs(spec["ucm_register_pin"], True)
                 self.assertEqual(
-                    (spec["chip"], spec["source_sha"], spec["workflow_sha"]),
-                    (chip, SDK, SHA),
+                    spec["runtime"],
+                    {"A2": "ascend", "A3": "ascend-a3", "A5": "ascend-a5"}[
+                        spec["chip"]
+                    ],
                 )
-                self.assertEqual(spec["business_date"], DAY)
-                self.assertEqual(spec["tag"], A5 + "-9" if chip == "A5" else A2 + "-3")
-                suffix = "009+develop.a5" if chip == "A5" else "003+develop"
-                self.assertEqual(spec["version"], f"0.1.0.dev{DAY}{suffix}")
-                if chip == "A5":
-                    self.assertIs(spec["kv_client_register_pin"], False)
-                    self.assertIs(spec["ucm_register_pin"], True)
-                else:
-                    self.assertNotIn("kv_client_register_pin", spec)
+            else:
+                self.assertEqual(spec["runtime"], "cuda")
+                self.assertNotIn("ucm_register_pin", spec)
+            self.assertRegex(job["image"], "@sha256:[0-9a-f]{64}$")
+        for request in ("A2", "A5", "all"):
+            self.dispatch(request)
+            self.assertEqual(plan, self.step("plan"))
+        self.assertEqual(self.writes, [])
 
     def test_reject_routing_changes(self):
-        for change in (
-            dict(PRIMARY_CHIP="both"),
-            dict(NIGHTLY_TRIGGER="external"),
-            dict(NIGHTLY_TRIGGER="typo"),
-            dict(NIGHTLY_CHIP="A5"),
-        ):
+        for override in [
+            {"NIGHTLY_TRIGGER": "external"},
+            {"GITHUB_REF": "refs/heads/other"},
+            {"SLOTS": ""},
+        ]:
             with self.assertRaises(SystemExit):
-                self.step("plan", **change)
-        self.data["schedule"] = "unrecognized"
-        with self.assertRaises(SystemExit):
+                self.step("plan", **override)
+        self.schedule("47 17 * * *")
+        with self.assertRaisesRegex(SystemExit, "Unexpected Nightly schedule"):
             self.step("plan")
-        self.schedule("A2", "47 17 * * *", "A5")
-        self.run["display_title"] = "KV Client A2 FAKE / schedule / develop"
-        with self.assertRaisesRegex(SystemExit, "target changed"):
-            self.step("plan", GITHUB_RUN_ATTEMPT="2")
-
-    def test_daily_and_manual_are_separate(self):
-        for chip, tag, other in (("A2", A2, A5), ("A5", A5, A2)):
-            self.dispatch(chip)
-            self.inventory([dict(tag_name=other + "-20", draft=False)])
-            self.assertEqual(self.build(self.step("plan"))["tag"], tag)
-            self.inventory([self.public(chip, n) for n in (10, 2, 1)])
-            self.assertEqual(self.step("plan"), {"build": "false"})
-            self.dispatch(chip, "")
-            self.assertEqual(self.build(self.step("plan"))["tag"], tag + "-11")
-            self.dispatch(chip, "20261227")
-            with self.assertRaisesRegex(SystemExit, "business date"):
-                self.step("plan")
-            self.dispatch(chip, "20261228", target="preview")
-            with self.assertRaisesRegex(SystemExit, "daily_date"):
-                self.step("plan")
-
-    def test_highest_public_run_gates_each_cron_and_dated_dispatch(self):
-        for chip, other in (("A5", "A2"), ("A2", "A5")):
-            latest = self.public(chip, 10)
-            self.inventory([self.public(chip, 2), latest])
-            run = self.rows["actions/runs/10"]
-            for mode in ("primary", "other", "dated"):
-                if mode == "dated":
-                    self.dispatch(chip)
-                elif mode == "primary":
-                    self.schedule(chip, "0 18 * * *", chip)
-                else:
-                    self.schedule(other, "47 17 * * *", chip)
-                with self.subTest(chip=chip, mode=mode):
-                    self.assertEqual(self.step("plan"), {"build": "false"})
-                    self.assertIn("already_published", self.log)
-                    with patch.dict(run, status="in_progress", conclusion=None):
-                        self.assertEqual(self.step("plan"), {"build": "false"})
-                        self.assertIn("in_progress", self.log)
-                    with patch.dict(run, conclusion="failure"):
-                        with self.assertRaisesRegex(SystemExit, "original publish"):
-                            self.step("plan")
-                    with patch.dict(latest["assets"][0], digest="bad"):
-                        with self.assertRaisesRegex(SystemExit, "original publish"):
-                            self.step("plan")
-            with patch.dict(run, conclusion="failure"):
-                self.dispatch(other)
-                self.assertEqual(self.build(self.step("plan"))["sequence"], 1)
-                self.dispatch(chip, "")
-                self.assertEqual(self.build(self.step("plan"))["sequence"], 11)
-
-    def test_business_day_belongs_to_run_creation(self):
-        for chip in ("A2", "A5"):
-            self.dispatch(chip, "20261227")
-            self.run["created_at"] = "2026-12-27T15:59:59Z"
-            first = self.step("plan")
-            self.assertEqual(self.build(first, "2")["business_date"], "20261227")
-            self.run["created_at"] = "2026-12-27T16:00:00Z"
-            with self.assertRaisesRegex(SystemExit, "business date"):
-                self.step("plan")
-            self.dispatch(chip)
-            self.assertEqual(self.build(self.step("plan"))["business_date"], DAY)
-
-    def test_duplicate_check_requires_the_reviewed_helper(self):
-        self.inventory([self.public("A2", 2)])
-        bad = base64.b64encode(b"raise AssertionError('untrusted')").decode()
-        with (
-            patch.dict(self.rows[HELPER_KEY], content=bad),
-            self.assertRaisesRegex(SystemExit, "helper digest"),
-        ):
-            self.step("plan")
-        with self.assertRaisesRegex(SystemExit, "Untrusted workflow"):
-            self.step("plan", WORKFLOW_SHA=SDK)
-        self.rows["releases?per_page=100"] = [[]]
-        with self.assertRaisesRegex(SystemExit, "changed during preflight"):
-            self.step("plan")
-
-    def test_failure_isolation_and_exhaustion(self):
-        for suffix in ("-1", "-01", "-1000", "-bad"):
-            self.inventory([dict(tag_name=A5 + suffix, draft=False)])
-            self.dispatch("A5")
-            with self.assertRaisesRegex(SystemExit, "Invalid or duplicate"):
-                self.step("plan")
-            self.dispatch("A2")
-            self.assertEqual(self.build(self.step("plan"))["tag"], A2)
-        self.inventory([], [A5 + "-999"])
         self.dispatch("A5")
-        with self.assertRaisesRegex(SystemExit, "exhausted"):
-            self.build(self.step("plan"))
+        for override in [{"ENABLED": "false"}, {"GITHUB_REF": "refs/heads/other"}]:
+            with self.assertRaises(SystemExit):
+                self.step("plan", **override)
+        self.run["display_title"] = "KV Client A5 FAKE / nightly / develop"
+        with self.assertRaisesRegex(SystemExit, "target changed"):
+            self.step("plan")
+        for invalid in ("A3", "A4", "both"):
+            self.dispatch(invalid)
+            with self.assertRaisesRegex(SystemExit, "Select"):
+                self.step("plan")
 
-    def test_build_retry_refreshes_slots_and_rejects_public_reruns(self):
-        plan = self.step("plan")
-        self.rows["actions/runs/41"] = dict(
-            event="schedule",
-            path=FILE,
-            head_branch="develop",
-            head_repository={"full_name": REPO},
+    def test_business_day_and_sequence(self):
+        tag = d.BATCH_TAG + DAY
+        self.inventory([dict(tag_name=tag + "-4", draft=True)], [tag + "-3"])
+        self.assertEqual(json.loads(self.step("plan")["spec"])["tag"], tag + "-5")
+        self.run["created_at"] = "2026-12-28T16:00:00Z"
+        self.assertEqual(
+            json.loads(self.step("plan")["spec"])["tag"], d.BATCH_TAG + "20261229"
         )
-        self.rows["actions/artifacts?per_page=100"][0]["artifacts"] = [
+        self.dispatch("A2")
+        with self.assertRaisesRegex(SystemExit, "business date changed"):
+            self.step("plan")
+        self.dispatch("A2", "")
+        self.assertEqual(json.loads(self.step("plan")["spec"])["sequence"], 1)
+
+    def test_occupied_unpublished_build_and_exhaustion(self):
+        plan = self.step("plan")
+        key = self.build(plan)["reservation"].replace("-42-try-", "-40-try-")
+        self.rows["actions/runs/40"] = owner_run(40, d.BATCH, "schedule", DAY, SHA)
+        self.rows["actions/artifacts?per_page=100"][0]["artifacts"].append(
             dict(
-                name=f"reservation-kvclient-nightly-{DAY}-{n}-{SDK[:12]}-{chip}-arm64-cp312-41-try-1",
-                workflow_run=dict(id=41, head_branch="develop"),
+                name="reservation-" + key,
+                workflow_run=dict(id=40, head_branch="develop"),
             )
-            for n, chip in ((3, "a2"), (7, "a5"))
-        ]
-        self.assertEqual(self.build(plan, "2")["sequence"], 4)
-        self.rows["tags?per_page=100"] = [[dict(name=A2 + "-5")]]
-        spec = self.build(plan, "2")
-        self.assertEqual((spec["run_attempt"], spec["sequence"]), (2, 6))
-        self.rows["releases?per_page=100"] = [
-            [dict(tag_name=A2 + "-6", draft=False, body="edited")]
-        ]
-        with self.assertRaisesRegex(SystemExit, "original publish"):
-            self.build(plan, "3")
-        with self.assertRaisesRegex(SystemExit, "original publish"):
-            self.step("plan", GITHUB_RUN_ATTEMPT="3")
+        )
+        self.assertEqual(json.loads(self.step("plan")["spec"])["sequence"], 2)
+        self.rows["actions/runs/40"]["head_branch"] = "untrusted"
+        self.assertEqual(json.loads(self.step("plan")["spec"])["sequence"], 1)
+        self.inventory([], [d.BATCH_TAG + DAY + "-999"])
+        with self.assertRaisesRegex(SystemExit, "exhausted"):
+            self.step("plan")
+
+    def test_legacy_or_invalid_tag_prohibits_mixed_releases(self):
+        for bad in (A2, A5, d.BATCH_TAG + DAY + "-1", d.BATCH_TAG + DAY + "-02"):
+            self.inventory([dict(tag_name=bad, draft=False)])
+            with self.assertRaisesRegex(SystemExit, "Invalid, legacy"):
+                self.step("plan")
 
     def test_preview_and_pr_have_no_public_identity(self):
-        self.dispatch("A5", "", target="preview")
-        self.assertIsNone(self.build(self.step("plan"))["tag"])
+        for chip, count in [("all", 10), ("A2", 1), ("A5", 1)]:
+            self.dispatch(chip, "", target="preview")
+            plan = self.step("plan", GITHUB_REF="refs/heads/trial")
+            self.assertEqual(len(json.loads(plan["matrix"])["include"]), count)
+            row = json.loads(self.build(plan, "2")["spec"])
+            self.assertIsNone(row["tag"])
+            self.assertIsNone(row["business_date"])
+            self.assertTrue(row["version"].endswith(".a2"))
+            self.assertEqual(row["build_type"], "preview")
         self.data.pop("inputs")
-        self.data.update(
-            number=7,
-            pull_request=dict(
-                draft=False,
-                base=dict(ref="develop", sha=SHA, repo=dict(full_name=REPO)),
-                head=dict(ref="feature", sha=SDK, repo=dict(full_name=REPO)),
-            ),
+        pr = dict(
+            draft=False,
+            base=dict(ref="develop", sha=SHA, repo=dict(full_name=REPO)),
+            head=dict(ref="feature", sha=SDK, repo=dict(full_name=REPO)),
         )
+        self.data.update(number=7, pull_request=pr)
         self.env.update(
             GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/7/merge"
         )
-        spec = self.build(self.step("plan"))
+        plan = self.step("plan")
+        self.assertEqual(len(json.loads(plan["matrix"])["include"]), 1)
+        row = json.loads(self.build(plan)["spec"])
         self.assertEqual(
-            (spec["build_type"], spec["pr_mode"], spec["chip"], spec["tag"]),
-            ("pr", "merge", "A2", None),
+            (row["chip"], row["pr_mode"], row["source_sha"], row["tag"]),
+            ("A2", "merge", SHA, None),
         )
-        self.data["pull_request"]["draft"] = True
+        self.assertNotIn("selector", row)
+        pr["changed_files"] = 1
+        self.rows["pulls/7"] = pr
+        self.rows["pulls/7/files?per_page=100"] = [[dict(filename="docs/note.md")]]
+        self.assertEqual(self.step("plan"), {"build": "false"})
+        self.rows["pulls/7/files?per_page=100"] = [
+            [dict(filename="kv_semantics/src/code.cc")]
+        ]
+        self.assertEqual(self.step("plan")["build"], "true")
+        pr["draft"] = True
         self.assertEqual(self.step("plan"), {"build": "false"})
 
-    def publish_fixture(self, chip="A2"):
-        self.schedule(chip, "0 18 * * *", chip)
-        self.inventory([])
-        spec = self.build(self.step("plan"))
-        wheel = (
-            f"uc_manager_kvclient_fake-{spec['version']}-cp312-cp312-linux_aarch64.whl"
-        )
-        h = digest(b"wheel")
-        manifest = json.dumps(
-            dict(spec, filename=wheel, sha256=h, ucm_version="0.11.0")
-        ).encode()
-        blobs = {
-            wheel: b"wheel",
-            "wheel-result.json": manifest,
-            "SHA256SUMS": f"{h}  {wheel}\n".encode(),
-        }
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as z:
-            for name, blob in blobs.items():
-                z.writestr(name, blob)
-        args = dict(
-            GITHUB_RUN_ATTEMPT="2",
-            SPEC=json.dumps(spec),
-            REQUESTED_CHIP=chip,
-            ARTIFACT="43",
-            DIGEST=digest(archive.getvalue()),
-            MANIFEST=digest(manifest),
-        )
-        self.rows["actions/artifacts/43"] = dict(
-            id=43,
-            name=f"kvclient-nightly-{DAY}-1-{SDK}-{chip.lower()}-arm64-cp312-42-try-1-m{digest(manifest)}",
-            workflow_run=dict(id=42, head_sha=SHA),
-            expired=False,
-        )
-        self.rows["actions/artifacts/43/zip"] = archive.getvalue()
-        note = (
-            "A5 functional target: generic ascend, UCM PIN on, KV Client PIN off. "
-            "Build/load checks used CANN 9.1.0 / 910B.\n"
-            if chip == "A5"
-            else ""
-        )
-        body = (
-            f"Source: https://github.com/{UPSTREAM}/commit/{SDK}\n"
-            f"Workflow: {SHA}\nRun: https://github.com/{REPO}/actions/runs/42\n"
-            f"{note}"
-            "ARM64 installation & loading passed. Device validation not performed.\n"
-            f"Artifact: 43\nManifest SHA256: {digest(manifest)}\nWheel SHA256: {h}"
-        )
-        tag = spec["tag"]
-        own = dict(
-            id=44,
-            tag_name=tag,
-            draft=False,
-            body=body,
-            prerelease=True,
-            target_commitish=SHA,
-            html_url="release",
-        )
-        self.rows["releases?per_page=100"] = [[own]]
-        self.rows["releases/44"] = own
-        self.rows["git/ref/tags/" + tag] = dict(
-            ref="refs/tags/" + tag, object=dict(sha=SHA, type="commit")
-        )
-        self.rows["releases/44/assets?per_page=100"] = [
-            [
-                dict(
-                    id=i,
-                    name=name,
-                    state="uploaded",
-                    size=len(blob),
-                    digest="sha256:" + digest(blob),
-                    browser_download_url=f"https://github.com/{REPO}/releases/download/{tag}/"
-                    + name.replace("+", "%2B"),
-                )
-                for i, (name, blob) in enumerate(blobs.items(), 1)
-            ]
+    def publish_fixture(self, retry_index=None):
+        self.plan = self.step("plan")
+        self.owner = owner_run(42, d.BATCH, "schedule", DAY, SHA)
+        self.tag = json.loads(self.plan["spec"])["tag"]
+        self.products = []
+        self.rows["actions/runs/42/artifacts?per_page=100"] = [
+            {"artifacts": self.products}
         ]
-        return args, own, blobs
+        self.rows["git/matching-refs/tags/" + self.tag] = []
+        Path("out").mkdir()
+        Path("sdk").mkdir()
+        Path("sdk/version.ini").write_bytes(b"UCM_VERSION=0.11.0\n")
+        for i in range(10):
+            attempt = 2 if i == retry_index else 1
+            built = self.build(self.plan, str(attempt), i)
+            spec = json.loads(built["spec"])
+            name = d.targets(spec["version"])[spec["target"]]["filename"]
+            binary = spec["target"].encode()
+            row = dict(
+                spec,
+                ucm_version="0.11.0",
+                filename=name,
+                sha256=digest(binary),
+                size=len(binary),
+            )
+            files = {
+                name: binary,
+                "SHA256SUMS": f"{digest(binary)}  {name}\n".encode(),
+                "wheel-result.json": (
+                    json.dumps(row, indent=2, sort_keys=True) + "\n"
+                ).encode(),
+            }
+            for k, v in files.items():
+                (Path("out") / k).write_bytes(v)
+            seal = self.step("build", 3, SPEC=built["spec"])
+            Path("out", name).unlink()
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as f:
+                for k, v in files.items():
+                    f.writestr(k, v)
+            data = buf.getvalue()
+            self.products.append(
+                dict(
+                    name=built["name"] + "-m" + seal["manifest"],
+                    expired=False,
+                    workflow_run=dict(id=42, head_branch="develop", head_sha=SHA),
+                    digest="sha256:" + digest(data),
+                    id=100 + i,
+                )
+            )
+            self.rows[f"actions/artifacts/{100+i}/zip"] = data
+        if retry_index is not None:
+            self.owner["run_attempt"] = 2
+            self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        return dict(MATRIX=self.plan["matrix"], SPEC=self.plan["spec"])
 
-    def test_mixed_reservations_and_sealed_products_survive_retries(self):
-        plan = self.step("plan")
-        self.rows["actions/runs/41"] = dict(
-            event="schedule",
-            path=FILE,
-            head_branch=d.REF,
-            head_repository={"full_name": REPO},
-        )
-        artifacts = self.rows["actions/artifacts?per_page=100"][0]["artifacts"]
-        for n, kind, source, marker in (
-            (3, "reservation-", SDK[:12], ""),
-            (5, "evidence-", SDK, ""),
-            (7, "", SDK, "-m" + "c" * 64),
+    def test_one_missing_or_duplicate_or_corrupt_target_never_writes(self):
+        args = self.publish_fixture()
+        for i in range(10):
+            item = self.products.pop(i)
+            with self.assertRaisesRegex(SystemExit, "Missing or duplicate"):
+                self.step("publish", **args)
+            self.products.insert(i, item)
+        self.products.append(self.products[0])
+        with self.assertRaisesRegex(SystemExit, "duplicate"):
+            self.step("publish", **args)
+        self.products.pop()
+        for change in (
+            dict(expired=True),
+            dict(digest="other"),
+            dict(workflow_run=dict(id=333)),
         ):
-            name = f"{kind}kvclient-nightly-{DAY}-{n}-{source}-a2-arm64-cp312-41-try-1{marker}"
-            artifacts.append(
-                dict(name=name, workflow_run=dict(id=41, head_branch=d.REF))
-            )
-            output = self.step(
-                "build",
-                SPEC=plan["spec"],
-                ARTIFACT_NAME=plan["name"],
-                OCCUPIED=plan.get("occupied", ""),
-                GITHUB_RUN_ATTEMPT="2",
-            )
-            self.assertEqual(json.loads(output["spec"])["sequence"], n + 1)
-            self.assertEqual(
-                output["name"],
-                f"kvclient-nightly-{DAY}-{n+1}-{SDK}-a2-arm64-cp312-42-try-2",
-            )
-            self.assertEqual(
-                output["reservation"],
-                f"kvclient-nightly-{DAY}-{n+1}-{SDK[:12]}-a2-arm64-cp312-42-try-2",
-            )
-        reservation = next(
-            s
-            for s in JOBS["build"]["steps"]
-            if s.get("with", {}).get("path") == "reservation.json"
-        )
-        self.assertEqual(
-            reservation["with"]["name"],
-            "reservation-${{ steps.identity.outputs.reservation }}",
-        )
-        upload = next(s for s in JOBS["build"]["steps"] if s.get("id") == "upload")
-        name = upload["with"]["name"]
-        self.assertIn(
-            ".build_type == 'nightly' && format('-m{0}', steps.seal.outputs.manifest) || ''",
-            name,
-        )
-        self.assertEqual(upload["with"]["retention-days"], "7")
-
-    def test_publish_checks_artifact_before_downloading_or_writing(self):
-        for chip in ("A2", "A5"):
-            args, _, _ = self.publish_fixture(chip)
-            record = self.rows["actions/artifacts/43"]
-            del self.rows["actions/artifacts/43/zip"]
-            name = record["name"]
-            for values in (
-                dict(id=44),
-                dict(expired=True),
-                dict(name=name.replace(SDK, SDK[:12])),
-                dict(name=name.replace("-try-1", "-try-2")),
-                dict(name=name.replace(args["MANIFEST"], "d" * 64)),
-                dict(name=name.replace("-m" + args["MANIFEST"], "")),
-                dict(workflow_run=dict(id=99, head_sha=SHA)),
-            ):
-                with (
-                    patch.dict(record, values),
-                    self.assertRaisesRegex(SystemExit, "Wrong or expired artifact"),
-                ):
+            with patch.dict(self.products[-1], change):
+                with self.assertRaises(SystemExit):
                     self.step("publish", **args)
+        broken = json.loads(args["MATRIX"])
+        broken["include"][1]["spec"]["source_sha"] = "0" * 40
+        with self.assertRaisesRegex(SystemExit, "mixed"):
+            self.step("publish", MATRIX=json.dumps(broken), SPEC=args["SPEC"])
+        self.assertEqual(self.writes, [])
 
-    def test_publish_rechecks_newest_public_owner_without_writing(self):
-        for chip in ("A2", "A5"):
-            args, own, _ = self.publish_fixture(chip)
-            latest = self.public(chip, 10)
-            self.rows["releases?per_page=100"] = [[latest, self.public(chip, 2)]]
-            run = self.rows["actions/runs/10"]
-
-            def check():
-                return self.step("publish", **args)
-
-            self.assertEqual(
-                check(), {"duplicate": "true", "coverage": "already_published"}
-            )
-            with patch.dict(run, status="queued", conclusion=None):
-                self.assertEqual(check()["coverage"], "in_progress")
-            for obj, change in (
-                (run, dict(conclusion="failure")),
-                (latest["assets"][0], dict(size=65537)),
-                (latest["assets"][1], dict(id=1)),
-                (latest, dict(tag_name=own["tag_name"] + "-bad")),
-                (self.rows[HELPER_KEY], dict(content="AA==")),
-            ):
-                with patch.dict(obj, change), self.assertRaises(SystemExit):
-                    check()
-            with self.assertRaisesRegex(SystemExit, "Untrusted workflow"):
-                self.step("publish", GITHUB_REF="refs/heads/other", **args)
-            with patch.dict(self.rows):
-                self.rows["releases?per_page=100"] = [[self.public(chip, 42)]]
-                with self.assertRaisesRegex(SystemExit, "ambiguous"):
-                    check()
-
-    def test_publish_retry_rechecks_own_assets_after_newer_manual_build(self):
-        for chip in ("A2", "A5"):
-            args, own, blobs = self.publish_fixture(chip)
-            self.rows["releases?per_page=100"] = [[self.public(chip, 2), own]]
-            with self.assertRaisesRegex(SystemExit, "Target mismatch"):
-                other = "A2" if chip == "A5" else "A5"
-                self.step("publish", **args, NIGHTLY_CHIP=other)
-            with self.assertRaisesRegex(SystemExit, "not enabled"):
-                self.step("publish", **args, ENABLED="false")
-            with (
-                patch.dict(own, body="edited"),
-                self.assertRaisesRegex(SystemExit, "identity conflict"),
-            ):
-                self.step("publish", **args)
-            urls = self.step("publish", **args)["urls"]
-            self.assertEqual(set(json.loads(urls)), set(blobs))
-            with patch.object(self, "gh", side_effect=self.reader(blobs)) as calls:
-                self.step("publish", 1, URLS=urls, TAG=own["tag_name"], PATH="offline")
-                self.assertEqual(calls.call_count, 3)
-
-    def test_draft_tag_conflict_prevents_upload_and_publication(self):
-        args, own, _ = self.publish_fixture()
-        own["draft"] = True
-        ref = "git/matching-refs/tags/" + own["tag_name"]
-        self.rows[ref] = [self.rows["git/ref/tags/" + own["tag_name"]]]
-        assets = self.rows["releases/44/assets?per_page=100"][0]
-        missing = assets.pop()
-        # Any attempted HTTP upload or non-GET gh request fails the test.
-        with self.assertRaisesRegex(SystemExit, "before draft upload"):
-            self.step("publish", **args)
-        assets.append(missing)
-        get = self.gh
-        seen = []
-
-        def collide(cmd, **kwargs):
-            if any(a.endswith(ref) for a in cmd):
-                seen.append(ref)
-                if len(seen) == 1:
-                    return b"[]"
-            return get(cmd, **kwargs)
-
-        with (
-            patch.object(self, "gh", side_effect=collide),
-            self.assertRaisesRegex(SystemExit, "Incomplete draft or tag conflict"),
+    def test_oversize_and_corrupt_wheel(self):
+        args = self.publish_fixture()
+        key = "actions/artifacts/100/zip"
+        with zipfile.ZipFile(io.BytesIO(self.rows[key])) as f:
+            original = {k: f.read(k) for k in f.namelist()}
+        for name, body in (
+            ("SHA256SUMS", b"x" * 65537),
+            ("wheel-result.json", b"{}"),
+            (next(iter(original)), b"damaged"),
         ):
-            self.step("publish", **args)
-        self.assertEqual(len(seen), 2)
-
-    def test_publish_rejects_oversize_before_any_release_write(self):
-        args, _, blobs = self.publish_fixture()
-        self.rows["releases?per_page=100"] = [[]]
-        for name, blob in blobs.items():
-            limit = 128 * 1024**2 if name.endswith(".whl") else 65536
-            oversized = type("Oversized", (bytes,), {"__len__": lambda _: limit + 1})
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                for k, v in original.items():
+                    z.writestr(k, body if k == name else v)
+            data = buf.getvalue()
             with (
-                self.subTest(asset=name),
-                patch.dict(blobs, {name: oversized(blob)}),
-                patch.object(zipfile.ZipFile, "read", side_effect=blobs.__getitem__),
-                self.assertRaisesRegex(SystemExit, "asset size"),
+                patch.dict(self.rows, {key: data}),
+                patch.dict(self.products[0], digest="sha256:" + digest(data)),
             ):
+                with self.assertRaisesRegex(SystemExit, "size|checksum"):
+                    self.step("publish", **args)
+        self.assertFalse(self.writes)
+
+    def test_partial_upload_retry_and_recovery(self):
+        args = self.publish_fixture()
+        self.break_at = 4
+        with self.assertRaises(TimeoutError):
+            self.step("publish", **args)
+        self.assertTrue(self.release["draft"])
+        self.assertEqual(len(self.assets), 4)
+        self.break_at = None
+        with patch.dict(self.assets[0], digest="bad"):
+            with self.assertRaisesRegex(SystemExit, "conflicting"):
                 self.step("publish", **args)
+        with patch.dict(
+            self.rows,
+            {"git/matching-refs/tags/" + self.tag: [dict(ref="refs/tags/" + self.tag)]},
+        ):
+            with self.assertRaisesRegex(SystemExit, "Tag conflict"):
+                self.step("publish", **args)
+        self.assertEqual(len(self.assets), 4)
+        self.step("publish", **args, GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(len(self.assets), 11)
+        self.assertEqual(len(self.writes), 13)
+        self.assertIs(self.release["draft"], False)
+        self.step("publish", **args, GITHUB_RUN_ATTEMPT="3")
+        self.assertEqual(len(self.writes), 13)
+        with self.assertRaisesRegex(SystemExit, "Already public"):
+            self.build(self.plan, "4")
+        with self.assertRaisesRegex(SystemExit, "Already public"):
+            self.step("plan", GITHUB_RUN_ATTEMPT="4")
+
+    def test_both_readers_accept_one_complete_public_batch_with_mixed_attempts(self):
+        args = self.publish_fixture(retry_index=9)
+        self.step("publish", **args)
+        manifest = json.loads(self.blobs["release-manifest.json"])
+        self.assertEqual(len(manifest["wheels"]), 10)
+        self.assertEqual([r["run_attempt"] for r in manifest["wheels"]], [1] * 9 + [2])
+        self.rows["actions/runs/42"] = self.owner
+        self.rows["actions/runs/42/attempts/2/jobs?per_page=100&page=1"] = dict(
+            total_count=1,
+            jobs=[
+                dict(
+                    name="publish",
+                    conclusion="success",
+                    steps=[
+                        dict(
+                            name="Read all published assets back without credentials",
+                            conclusion="success",
+                        )
+                    ],
+                )
+            ],
+        )
+
+        def get(path):
+            if "/artifacts?" in path:
+                return dict(total_count=len(self.products), artifacts=self.products)
+            if "/jobs?" in path:
+                return self.rows["actions/runs/42/attempts/2/jobs?per_page=100&page=1"]
+            return self.rows[path[1:]]
+
+        for machine in ("A2", "A5"):
+            receipt, owner = d.public_status(
+                get, [self.release], DAY, machine, details=True
+            )
+            _, record = d._run_record(get, owner, DAY, machine)
+            bound = d._bind_public(record, receipt)
+            self.assertEqual(
+                bound["release_sha256"], digest(self.blobs["release-manifest.json"])
+            )
+            self.assertEqual(len(bound["products"]), 10)
+            self.assertEqual(
+                bound["wheel_sha256"],
+                digest((machine.lower() + "-arm64-cp312").encode()),
+            )
+        self.products.pop(3)
+        with self.assertRaises(d.CheckError):
+            d._run_record(get, self.owner, DAY, "A5")
+
+    def test_duplicate_and_new_manual_version(self):
+        args = self.publish_fixture()
+        self.step("publish", **args)
+        self.rows["actions/runs/42"] = self.owner
+        self.rows["actions/runs/43"] = self.run
+        self.env["GITHUB_RUN_ID"] = "43"
+        self.inventory([self.release])
+        self.assertEqual(self.step("plan"), {"build": "false"})
+        for site in ("A2", "A5"):
+            self.dispatch(site)
+            self.assertEqual(self.step("plan"), {"build": "false"})
+        with self.assertRaisesRegex(SystemExit, "helper digest"):
+            self.step("plan", KVCLIENT_GUARD_SHA256="bad")
+        with patch.dict(self.owner, conclusion="failure"):
+            with self.assertRaisesRegex(SystemExit, "failed validation"):
+                self.step("plan")
+        self.dispatch("A5", "")
+        self.assertEqual(json.loads(self.step("plan")["spec"])["tag"], self.tag + "-2")
 
     def reader(self, blobs):
         def read(cmd, env):
@@ -623,9 +639,10 @@ class WorkflowTests(unittest.TestCase):
         return read
 
     def test_readback_retries_discard_partial_bytes(self):
-        args, own, blobs = self.publish_fixture("A5")
+        args = self.publish_fixture()
+        blobs = self.blobs
         urls = self.step("publish", **args)["urls"]
-        params = dict(URLS=urls, TAG=own["tag_name"], PATH="offline")
+        params = dict(URLS=urls, TAG=self.tag, PATH="offline")
         read = self.reader(blobs)
         failed = subprocess.CalledProcessError(18, "curl", output=b"partial")
         tried = []
@@ -641,7 +658,7 @@ class WorkflowTests(unittest.TestCase):
             patch.object(self, "gh", side_effect=interrupt),
         ):
             self.step("publish", 1, **params)
-            self.assertEqual(len(tried), 4)
+            self.assertEqual(len(tried), 12)
             self.assertEqual(tried[0], tried[1])
             self.assertIn("%2B", tried[0])
             sleep.assert_called_once_with(1)
@@ -653,7 +670,7 @@ class WorkflowTests(unittest.TestCase):
             self.step("publish", 1, **params)
         self.assertEqual(get.call_count, 4)
         with (
-            patch.dict(blobs, {"SHA256SUMS": b"corrupt"}),
+            patch.dict(blobs, {"release-manifest.json": b"corrupt"}),
             patch.object(self, "gh", side_effect=read),
             self.assertRaisesRegex(SystemExit, "differs"),
         ):
