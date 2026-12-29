@@ -20,6 +20,7 @@ from unittest.mock import patch
 import yaml
 from test_dispatch_nightly import d, owner_run
 import prepare_runtime as selector
+from wheel_members import file_names
 
 HERE = Path(__file__).resolve().parent
 SELECTOR = HERE.parents[1] / selector.SELECTOR
@@ -242,6 +243,34 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("vars.KVCLIENT_NIGHTLY_PUBLISH == 'true'", JOBS["publish"]["if"])
         self.assertEqual(JOBS["retry-guard"]["permissions"], {})
         self.assertIn("needs.publish.result == 'skipped'", JOBS["retry-guard"]["if"])
+
+    def test_auditwheel_directory_entries_do_not_hide_files(self):
+        def inspect(extra):
+            with zipfile.ZipFile("members.zip", "w") as z:
+                z.writestr("ucm/lib.so", b"payload")
+                z.writestr("pkg.dist-info/RECORD", b"metadata")
+                for path, data in extra:
+                    z.writestr(path, data)
+            with zipfile.ZipFile("members.zip") as z:
+                return file_names(z)
+
+        expected = {"ucm/lib.so", "pkg.dist-info/RECORD"}
+        self.assertEqual(inspect([]), expected)
+        self.assertEqual(inspect([("ucm/", b""), ("pkg.dist-info/", b"")]), expected)
+        self.assertNotEqual(inspect([("ucm/extra.so", b"extra")]), expected)
+        link = zipfile.ZipInfo("ucm/link")
+        link.external_attr = 0o120777 << 16
+        for path, data in (
+            ("ucm/", b"content"),
+            ("unused/", b""),
+            ("../x", b""),
+            ("ucm", b"x"),
+            (link, b"x"),
+        ):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                inspect([(path, data)])
+        with self.assertWarns(UserWarning), self.assertRaises(ValueError):
+            inspect([("ucm/lib.so", b"duplicate")])
 
     def test_runtime_mapping_is_exact_and_reversible(self):
         planned, updated, patch_bytes = selector.resolve(SDK_CMAKE)

@@ -1,7 +1,10 @@
-import copy, hashlib, io, json, os, re, shutil, stat
+import copy, hashlib, io, json, os, re, shutil, stat, sys
 from pathlib import Path, PurePosixPath
 from elftools.elf.elffile import ELFFile
 from wheel.wheelfile import WheelFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wheel_members import file_names
 
 
 def check(ok, message):
@@ -249,12 +252,26 @@ with WheelFile(str(raw)) as source, WheelFile(str(dest), "w") as output:
             raise SystemExit("Device CLI or hardware driver in Wheel: " + path)
         if path in expected:
             raise SystemExit("Duplicate wheel entry: " + path)
-        if content.startswith(b"\x7fELF") or path.endswith(".so"):
+        if (
+            content.startswith(b"\x7fELF")
+            or path.endswith(".so")
+            or path == "bin/drampool"
+        ):
             elf = ELFFile(io.BytesIO(content))
+            # The upstream A3 DRAM store installs this executable in COMPONENT ucm.
+            is_tool = path == "bin/drampool"
+            if is_tool:
+                check(
+                    spec["chip"] == "A3"
+                    and sum(p.endswith("/bin/drampool") for p in install) == 1
+                    and (member.external_attr >> 16) & 0o111
+                    and any(s["p_type"] == "PT_INTERP" for s in elf.iter_segments()),
+                    "A3 Drampool executable and CMake install",
+                )
             check(
                 elf["e_machine"] == elf_machine
                 and elf.elfclass == 64
-                and elf["e_type"] == "ET_DYN",
+                and elf["e_type"] == ("ET_EXEC" if is_tool else "ET_DYN"),
                 path + " native ELF",
             )
             tags = list(elf.get_section_by_name(".dynamic").iter_tags())
@@ -350,7 +367,6 @@ with WheelFile(str(dest)) as result:
 # Repair before sealing. Reuse the same metadata, manylinux and dependency checks
 # as the official release; the independent distribution never ships vendor libs.
 import subprocess
-import sys
 
 sys.path.insert(0, str(Path(".github/release").resolve()))
 from ucm_release.wheel import record_wheel_result
@@ -384,12 +400,18 @@ check(
 )
 with WheelFile(str(final)) as result:
     check(
-        set(result.namelist()) == set(expected) | {info + "RECORD"},
+        file_names(result) == set(expected) | {info + "RECORD"},
         "unchanged member set after repair",
     )
     for name, digest in expected.items():
-        if name.endswith(".so"):
-            check(sha(result.read(name)) == digest, "unchanged ELF: " + name)
+        if name != info + "WHEEL" and sha(result.read(name)) != digest:
+            raise SystemExit("Unexpected payload change after repair: " + name)
+    check(("bin/drampool" in expected) == (spec["chip"] == "A3"), "A3-only Drampool")
+    check(
+        f"Tag: {abi_tag}-{abi_tag}-{spec['platform']}".encode()
+        in result.read(info + "WHEEL").splitlines(),
+        "repaired platform tag",
+    )
 
 report = audit / "auditwheel.txt"
 with report.open("wb") as stream:

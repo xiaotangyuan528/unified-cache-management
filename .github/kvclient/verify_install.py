@@ -3,6 +3,9 @@ import subprocess, sys, zipfile
 from base64 import urlsafe_b64encode
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wheel_members import file_names
+
 
 def check(ok, reason):
     if not ok:
@@ -25,15 +28,15 @@ check(
 )
 (wheel,) = Path("/out").glob("*.whl")
 with zipfile.ZipFile(wheel) as z:
-    (record,) = [f for f in z.namelist() if f.endswith(".dist-info/RECORD")]
+    names = file_names(z)
+    (record,) = [f for f in names if f.endswith(".dist-info/RECORD")]
     rows = list(csv.reader(z.read(record).decode().splitlines()))
     check(
         not any(Path(row[0]).name in {"kv_ns_size_tool", "kv-test"} for row in rows),
         "Unexpected CLI in final RECORD",
     )
     check(
-        len(rows) == len(set(z.namelist())) == len(z.namelist())
-        and {r[0] for r in rows} == set(z.namelist()),
+        len(rows) == len(names) and {r[0] for r in rows} == names,
         "RECORD membership mismatch",
     )
     for path, digest, size in rows:
@@ -43,7 +46,7 @@ with zipfile.ZipFile(wheel) as z:
         b = z.read(path)
         h = urlsafe_b64encode(hashlib.sha256(b).digest()).rstrip(b"=").decode()
         check(digest == "sha256=" + h and str(len(b)) == size, "Bad RECORD: " + path)
-        if path.endswith(".so"):
+        if path.endswith(".so") or path == "bin/drampool":
             check(
                 dist.locate_file(path).read_bytes() == b,
                 "Installed ELF differs: " + path,
