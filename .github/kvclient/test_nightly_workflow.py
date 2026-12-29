@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -172,6 +173,27 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(JOBS["retry-guard"]["permissions"], {})
         self.assertIn("needs.publish.result == 'skipped'", JOBS["retry-guard"]["if"])
         self.assertEqual(JOBS["build"]["permissions"]["contents"], "read")
+
+    def test_only_the_verified_wheel_can_reach_pip(self):
+        script, = (step["run"] for step in JOBS["build"]["steps"]
+                   if "CHECK_WHEEL" in step.get("run", ""))
+        before, after = script.split("\nCHECK_WHEEL\n")
+        self.assertNotIn("-m pip install", before)
+        self.assertIn('"${wheels[0]}"', after.split("-m pip install", 1)[1].splitlines()[0])
+        code = before.split('"${wheels[0]}" <<\'CHECK_WHEEL\'\n', 1)[1]
+        wheel = Path("candidate.whl")
+        wheel.write_bytes(b"original")
+        Path("wheel-result.json").write_text(
+            json.dumps({"filename": wheel.name, "sha256": digest(wheel.read_bytes())})
+        )
+        with patch.object(sys, "argv", ["-", str(wheel)]):
+            exec(code, {})
+            wheel.write_bytes(b"modified")
+            with self.assertRaisesRegex(SystemExit, "SHA256 mismatch"):
+                exec(code, {})
+        with patch.object(sys, "argv", ["-", "different.whl"]):
+            with self.assertRaisesRegex(SystemExit, "filename"):
+                exec(code, {})
 
     def test_both_crons_and_numbering(self):
         self.inventory([dict(tag_name=A2 + "-2", draft=True)], [A5 + "-8"])

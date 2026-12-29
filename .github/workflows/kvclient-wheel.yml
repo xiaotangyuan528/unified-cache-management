@@ -773,9 +773,23 @@ jobs:
           unset PYTHONPATH LD_PRELOAD
           export LD_LIBRARY_PATH="/opt/host-hal${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           echo 'e84b2bf240bfab3412193bcdf7415b2eb8cf64a2fdca52a2ab0ff7f587a538c9  /opt/host-hal/libascend_hal.so' | sha256sum -c -
+          wheels=(/out/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python3.12 -I - "${wheels[0]}" <<'CHECK_WHEEL'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          wheel = Path(sys.argv[1])
+          result = json.loads(wheel.with_name("wheel-result.json").read_bytes())
+          if wheel.is_symlink() or wheel.name != result["filename"]:
+              raise SystemExit("Unexpected Wheel filename before installation")
+          with wheel.open("rb") as source:
+              if hashlib.file_digest(source, "sha256").hexdigest() != result["sha256"]:
+                  raise SystemExit("Wheel SHA256 mismatch before installation")
+          CHECK_WHEEL
           python3.12 -I -m venv /tmp/check
           py=/tmp/check/bin/python
-          "$py" -I -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: /out/*.whl
+          "$py" -I -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: "${wheels[0]}"
           "$py" -I -m pip check
           "$py" -I - <<'PY'
           import csv, ctypes, hashlib, importlib.metadata as metadata, json, os, platform
