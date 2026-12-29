@@ -1,5 +1,14 @@
-import copy, hashlib, io, json, os, re, shutil, stat, sys
+import copy
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import sys
 from pathlib import Path, PurePosixPath
+
 from elftools.elf.elffile import ELFFile
 from wheel.wheelfile import WheelFile
 

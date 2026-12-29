@@ -392,18 +392,28 @@ def check_release(api, release, day, chip, sequence, *, details=False):
         return {"status": "in_progress", **run_info(rid)}
     if row["status"] != "completed" or row["conclusion"] != "success":
         raise CheckError(f"Public Nightly run {rid} failed validation")
+    if joint and _phase(api, row) != "published":
+        raise CheckError("Joint Nightly owner did not publish and read back its assets")
     return {"status": "already_published", "tag": tag, **run_info(rid)}
 
 
-def public_status(api, releases, day, chip, *, details=False):
+def public_status(api, releases, day, chip, *, details=False, joint_request=False):
     """Use the same highest canonical sequence in preflight, plan and publication."""
     stream = "a5-develop" if chip == "A5" else "develop"
     legacy = f"kvclient-nightly/{stream}-{day}"
+    old_tags = (f"kvclient-nightly/develop-{day}", f"kvclient-nightly/a5-develop-{day}")
+    has_legacy = has_joint = False
     public = {}
     for release in releases:
+        if release["draft"] is True:
+            continue
         tag = release["tag_name"]
+        has_legacy |= tag.startswith(old_tags)
+        has_joint |= tag.startswith(BATCH_TAG + day)
+        if has_legacy and has_joint:
+            raise CheckError("Mixed single-chip and joint publications on one day")
         prefix = BATCH_TAG + day if tag.startswith(BATCH_TAG) else legacy
-        if release["draft"] is True or not tag.startswith(prefix):
+        if not tag.startswith(prefix):
             continue
         suffix = tag[len(prefix) :]
         if suffix and not re.fullmatch(r"-(?:[2-9]|[1-9][0-9]{1,2})", suffix):
@@ -413,9 +423,11 @@ def public_status(api, releases, day, chip, *, details=False):
             raise CheckError("Duplicate Nightly sequence. Inspect the conflicting tag.")
         public[sequence] = release
     if not public:
+        if joint_request and has_legacy:
+            raise CheckError(
+                "Single-chip Nightly already published. Start joint delivery on a new day."
+            )
         return None
-    if len({r["tag_name"].startswith(BATCH_TAG) for r in public.values()}) > 1:
-        raise CheckError("Mixed single-chip and joint publications on one day")
     highest = max(public)
     try:
         return check_release(api, public[highest], day, chip, highest, details=details)
@@ -444,17 +456,17 @@ _ARTIFACT = re.compile(
 )
 
 
-def _attempts(items, row, day, target):
-    """One number per actual build. Retrying just publish reuses the original one."""
+def _attempts(items, row, day, target=None):
+    """Index every attempt, including attempts that retained only diagnostics."""
     rid = row["id"]
-    records, ids = {}, set()
-    allowed = set(targets("")) if batch_run(row) else {target}
+    histories = {key: {} for key in (targets("") if target is None else [target])}
+    ids = set()
     for item in items:
         m = _ARTIFACT.fullmatch(item["name"])
         owner = item["workflow_run"]
         if (
             not m
-            or m["target"] not in allowed
+            or m["target"] not in histories
             or m["day"] != day
             or int(m["id"]) != rid
             or owner["id"] != rid
@@ -465,10 +477,9 @@ def _attempts(items, row, day, target):
             or item["id"] < 1
             or item["id"] in ids
         ):
-            raise CheckError("Unexpected or expired Nightly artifact")
+            raise CheckError("Unexpected, duplicate or expired Nightly artifact")
         ids.add(item["id"])
-        if m["target"] != target:
-            continue
+        records = histories[m["target"]]
         attempt, seq, source = int(m["attempt"]), int(m["seq"]), m["source"]
         kind = m["kind"] or "product"
         record = records.setdefault(attempt, {"sequence": seq, "prefix": source[:12]})
@@ -489,18 +500,42 @@ def _attempts(items, row, day, target):
             record["manifest"] = m["manifest"]
         elif kind == "reservation-":
             record["reserved_at"] = item.get("created_at")
-    seqs = [records[i]["sequence"] for i in sorted(records)]
-    if batch_run(row):
-        # Rerunning failed matrix jobs keeps the plan and its common sequence.
-        if seqs != sorted(seqs):
-            raise CheckError("Decreasing Nightly build numbers")
-    elif seqs != sorted(set(seqs)):
-        raise CheckError("Non-increasing Nightly build numbers")
-    return records
+    for records in histories.values():
+        seqs = [records[i]["sequence"] for i in sorted(records)]
+        if target is None:
+            # Rerunning failed matrix jobs keeps the plan and its common sequence.
+            if seqs != sorted(seqs):
+                raise CheckError("Decreasing Nightly build numbers")
+        elif seqs != sorted(set(seqs)):
+            raise CheckError("Non-increasing Nightly build numbers")
+    return histories
+
+
+def matrix_products(histories, sequence, source):
+    """Publisher and reader must select the same last attempt for every target."""
+    evidence = {}
+    for target, attempts in histories.items():
+        attempt = max(attempts, default=0)
+        record = attempts.get(attempt, {})
+        if (
+            not record.get("product")
+            or not record.get("manifest")
+            or record["sequence"] != sequence
+            or record["source"] != source
+        ):
+            raise CheckError(
+                f"Missing or mismatched Nightly product: {target} (attempt {attempt})"
+            )
+        evidence[target] = dict(
+            artifact_id=record["product"],
+            run_attempt=attempt,
+            manifest_sha256=record["manifest"],
+        )
+    return evidence
 
 
 def _phase(api, row):
-    """Read jobs only for failures, retries and successful runs without a product."""
+    """Validate the actual publish and readback steps, including on a first run."""
     path = f"/actions/runs/{row['id']}/attempts/{row['run_attempt']}/jobs"
     jobs = {j["name"]: j for j in pages(api, path, "jobs")}
     builds = [
@@ -526,7 +561,7 @@ def _phase(api, row):
             return "duplicate"
         if publish.get("conclusion") == "success" and readback == ["success"]:
             return "published"
-        raise CheckError("Successful retry lacks verified publication")
+        raise CheckError("Successful run lacks verified publication")
     for name in ("inventory", "plan", "build", "publish", "retry-guard"):
         if name == "build" and any(b not in ("success", "skipped") for b in builds):
             return "build"
@@ -559,35 +594,25 @@ def _run_record(api, row, day, chip):
         raise CheckError("Unknown Nightly run status")
     items = list(pages(api, f"/actions/runs/{rid}/artifacts", "artifacts"))
     selected = chip.lower() + "-arm64-cp312"
-    attempts = _attempts(items, row, day, selected)
+    joint = batch_run(row)
+    histories = _attempts(items, row, day, None if joint else selected)
+    attempts = histories[selected]
     evidence = {}
     record = attempts.get(attempt)
     phase = "build" if record else "pending"
     if status == "success":
-        if not record:
+        if joint or not record:
             # A publish-only retry may reuse a product, a successful skip cannot.
             phase = _phase(api, row)
-            if phase == "duplicate" and not attempts:
+            if phase == "duplicate" and not items:
                 return None
             if phase != "published" or not attempts:
                 raise CheckError("Cannot bind retry to its build")
             record = attempts[max(attempts)]
-        if batch_run(row):
-            for target in targets(""):
-                peers = _attempts(items, row, day, target)
-                peer = peers[max(peers)] if peers else {}
-                if (
-                    not peer.get("product")
-                    or not peer.get("manifest")
-                    or peer["sequence"] != record["sequence"]
-                    or peer["source"] != record.get("source")
-                ):
-                    raise CheckError(f"Missing or mismatched Nightly product: {target}")
-                evidence[target] = dict(
-                    artifact_id=peer["product"],
-                    run_attempt=max(peers),
-                    manifest_sha256=peer["manifest"],
-                )
+        if joint:
+            evidence = matrix_products(
+                histories, record["sequence"], record.get("source")
+            )
         if "product" not in record:
             raise CheckError("Missing product for successful Nightly")
         phase = "published"
@@ -598,6 +623,14 @@ def _run_record(api, row, day, chip):
     elif record and "product" in record:
         phase = "publish"
     n = record["sequence"] if record else None
+    if joint and status in ("failed", "cancelled"):
+        # A partial retry may only have rebuilt a different platform. Never
+        # use that platform's artifact as this site's, only its shared number.
+        numbers = {h[attempt]["sequence"] for h in histories.values() if attempt in h}
+        if len(numbers) > 1:
+            raise CheckError("Conflicting joint Nightly build numbers")
+        if numbers:
+            n = numbers.pop()
     source = record.get("source", record["prefix"]) if record else ""
     # Never order an old build by the later time of its publish-only retry.
     stamp = record.get("reserved_at") if record else None
@@ -655,11 +688,18 @@ def _bind_public(build, receipt):
     )
 
 
-def _snapshot(api, chip, day):
+def _snapshot(api, chip, day, *, joint_request=False):
     start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=BEIJING)
     since = start.astimezone(timezone.utc)
     until = since + timedelta(days=1, seconds=-1)
-    public = public_status(api, pages(api, "/releases"), day, chip, details=True)
+    public = public_status(
+        api,
+        pages(api, "/releases"),
+        day,
+        chip,
+        details=True,
+        joint_request=joint_request,
+    )
     receipt, owner = public or (None, None)
     published = None
     records = []
@@ -677,14 +717,17 @@ def _snapshot(api, chip, day):
         if not batch_run(row) and row["display_title"] != title(row["event"], chip):
             if row["display_title"] == title(
                 row["event"], "A2" if chip == "A5" else "A5"
-            ) or (
-                row["display_title"]
-                in {
-                    f"KV Client {c} FAKE / {mode} / {REF}"
-                    for c in ("A2", "A5", "all")
-                    for mode in ("cron-disabled", "preview", "pr-head")
-                }
             ):
+                if joint_request and row["status"] in IN_FLIGHT and not owner:
+                    raise CheckError(
+                        "A single-chip Nightly is still running. Check again before joint delivery."
+                    )
+                continue
+            if row["display_title"] in {
+                f"KV Client {c} FAKE / {mode} / {REF}"
+                for c in ("A2", "A5", "all")
+                for mode in ("cron-disabled", "preview", "pr-head")
+            }:
                 continue
             raise CheckError("Unrecognized Nightly target")
         check_owner(row, day, chip)
@@ -735,7 +778,7 @@ def _snapshot(api, chip, day):
     return build["status"], build, published
 
 
-def nightly_status(api, *, chip, day):
+def nightly_status(api, *, chip, day, joint_request=False):
     """GET-only snapshot. A failed build is a known result, an incomplete scan is not."""
     result = dict(
         chip=chip,
@@ -753,7 +796,7 @@ def nightly_status(api, *, chip, day):
     ):
         return dict(result, reason="Expected A2/A5 and Beijing YYYYMMDD")
     try:
-        state, build, public = _snapshot(api, chip, day)
+        state, build, public = _snapshot(api, chip, day, joint_request=joint_request)
     except CheckError as exc:
         return dict(result, reason=str(exc))
     except (TimeoutError, http.client.HTTPException) as exc:
@@ -838,7 +881,7 @@ def dispatch(api, *, run=False, chip="A5", day=None):
             ("A5" if fallback_chip == "A2" else "A2") if dual and not mode else None
         ),
     )
-    snapshot = nightly_status(api, chip=chip, day=day)
+    snapshot = nightly_status(api, chip=chip, day=day, joint_request=joint)
     if not snapshot["complete"]:
         raise CheckError(snapshot["reason"] + " " + RECOVERY)
     if snapshot["status"] != "ready":

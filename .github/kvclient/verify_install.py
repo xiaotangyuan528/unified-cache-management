@@ -1,5 +1,13 @@
-import csv, ctypes, hashlib, importlib.metadata as metadata, json, os, platform
-import subprocess, sys, zipfile
+import csv
+import ctypes
+import hashlib
+import importlib.metadata as metadata
+import json
+import os
+import platform
+import subprocess
+import sys
+import zipfile
 from base64 import urlsafe_b64encode
 from pathlib import Path
 

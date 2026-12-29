@@ -141,6 +141,13 @@ class DispatchTests(unittest.TestCase):
     def posts(self):
         return [c for c in self.calls if c[0] == "POST"]
 
+    def use_dual_workflow(self):
+        source = self.responses["/contents/" + d.FILE]
+        body = base64.b64decode(source["content"])
+        v2 = body.replace(b"KVCLIENT_DISPATCH_API: '3'", b"KVCLIENT_DISPATCH_API: '2'")
+        self.assertNotEqual(body, v2)
+        source["content"] = base64.b64encode(v2).decode()
+
     def owner(self, rid=65, chip="A5", event="workflow_dispatch"):
         return owner_run(rid, chip, event, "20261224", self.sha)
 
@@ -246,6 +253,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_once_with_failed_run_and_other_chip(self):
+        self.use_dual_workflow()
         self.responses["/releases"] = [
             {"draft": True, "tag_name": "kvclient-nightly/a5-develop-20261224"},
             {"draft": False, "tag_name": "kvclient-nightly/develop-20261224"},
@@ -369,6 +377,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.posts(), [])
 
     def test_inflight_other_chip_and_disabled_cron_do_not_suppress(self):
+        self.use_dual_workflow()
         other = dict(self.owner(42, "A5"), status="in_progress")
         off = dict(
             self.owner(43, "A2", "schedule"),
@@ -384,6 +393,26 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(result["github_cron_other_chip"])
         self.assertEqual(result["status"], "dispatched")
         self.assertEqual(len(self.posts()), 1)
+
+    def test_joint_request_never_posts_over_a_legacy_publication_or_active_run(self):
+        for site, other in (("A2", "A5"), ("A5", "A2")):
+            with self.subTest(site=site):
+                legacy, _, _ = public_fixture(other, 2, "20261224", self.sha)
+                self.responses["/releases"] = [legacy]
+                self.assertEqual(self.status(site)["status"], "ready")
+                for run in (False, True):
+                    with self.assertRaisesRegex(d.CheckError, "Single-chip"):
+                        d.dispatch(self.api, chip=site, run=run)
+                self.responses["/releases"] = [dict(legacy, draft=True)]
+                active = dict(
+                    self.owner(92, other), status="in_progress", conclusion=None
+                )
+                path = d.WORKFLOW + "/runs"
+                with patch.dict(self.responses, {path: dict(workflow_runs=[active])}):
+                    with self.assertRaisesRegex(d.CheckError, "still running"):
+                        d.dispatch(self.api, chip=site, run=True)
+                self.assertEqual(d.dispatch(self.api, chip=site)["status"], "ready")
+        self.assertEqual(self.posts(), [])
 
     def test_latest_across_pages_and_chip_specific_failures(self):
         for chip, other in (("A2", "A5"), ("A5", "A2")):

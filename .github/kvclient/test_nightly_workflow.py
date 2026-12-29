@@ -1,25 +1,25 @@
 """Exercise the actual workflow's planning, numbering and publish checks offline."""
 
 import base64
-import shutil
-import urllib.parse
-import http.client
 import hashlib
+import http.client
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import prepare_runtime as selector
 import yaml
 from test_dispatch_nightly import d, owner_run
-import prepare_runtime as selector
 from wheel_members import file_names
 
 HERE = Path(__file__).resolve().parent
@@ -459,6 +459,16 @@ class WorkflowTests(unittest.TestCase):
     def publish_fixture(self, retry_index=None):
         self.plan = self.step("plan")
         self.owner = owner_run(42, d.BATCH, "schedule", DAY, SHA)
+        self.published_job = dict(
+            name="publish",
+            conclusion="success",
+            steps=[
+                dict(name=JOBS["publish"]["steps"][-1]["name"], conclusion="success")
+            ],
+        )
+        self.rows["actions/runs/42/attempts/1/jobs?per_page=100&page=1"] = dict(
+            total_count=1, jobs=[self.published_job]
+        )
         self.tag = json.loads(self.plan["spec"])["tag"]
         self.products = []
         self.rows["actions/runs/42/artifacts?per_page=100"] = [
@@ -516,7 +526,7 @@ class WorkflowTests(unittest.TestCase):
         args = self.publish_fixture()
         for i in range(10):
             item = self.products.pop(i)
-            with self.assertRaisesRegex(SystemExit, "Missing or duplicate"):
+            with self.assertRaisesRegex(SystemExit, "Missing or mismatched"):
                 self.step("publish", **args)
             self.products.insert(i, item)
         self.products.append(self.products[0])
@@ -536,6 +546,52 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "mixed"):
             self.step("publish", MATRIX=json.dumps(broken), SPEC=args["SPEC"])
         self.assertEqual(self.writes, [])
+
+    def test_latest_target_attempt_must_produce_its_own_product(self):
+        args = self.publish_fixture()
+        for i, item in enumerate(self.products.copy()):
+            name = item["name"].split("-m", 1)[0].replace("-try-1", "-try-2")
+            evidence = dict(item, name="evidence-" + name, id=700 + i)
+            reservation = dict(
+                item, name="reservation-" + name.replace(SDK, SDK[:12]), id=800 + i
+            )
+            for extra in ([evidence], [reservation], [evidence, reservation]):
+                with self.subTest(target=i, count=len(extra)):
+                    self.products.extend(extra)
+                    with self.assertRaisesRegex(SystemExit, "attempt 2"):
+                        self.step("publish", **args, GITHUB_RUN_ATTEMPT="2")
+                    del self.products[-len(extra) :]
+        self.assertFalse(self.writes)
+        # An actual publish-only retry has no later build reservation.
+        self.step("publish", **args, GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(len(self.assets), 11)
+
+    def test_partial_failed_retry_keeps_one_batch_number_for_both_sites(self):
+        self.publish_fixture()
+        failed = dict(self.owner, run_attempt=2, conclusion="failure")
+        jobs = [dict(name="build (a5-arm64-cp312)", conclusion="failure")]
+
+        def get(path):
+            if "/jobs?" in path:
+                return dict(jobs=jobs)
+            return dict(artifacts=self.products)
+
+        for chip in ("A2", "A5"):
+            _, entry = d._run_record(get, failed, DAY, chip)
+            self.assertIsNone(entry["sequence"])
+
+        def retry(target, n, aid):
+            key = f"reservation-kvclient-nightly-{DAY}-{n}-{SDK[:12]}-{target}-arm64-cp312-42-try-2"
+            return dict(self.products[0], name=key, id=aid)
+
+        self.products.append(retry("a5", 1, 810))
+        for chip in ("A2", "A5"):
+            _, entry = d._run_record(get, failed, DAY, chip)
+            self.assertEqual((entry["sequence"], entry["phase"]), (1, "build"))
+            self.assertIsNone(entry["artifact_id"])
+        self.products.append(retry("a2", 2, 811))
+        with self.assertRaisesRegex(d.CheckError, "Conflicting joint"):
+            d._run_record(get, failed, DAY, "A2")
 
     def test_oversize_and_corrupt_wheel(self):
         args = self.publish_fixture()
@@ -710,6 +766,39 @@ class WorkflowTests(unittest.TestCase):
         self.products.pop(3)
         with self.assertRaises(d.CheckError):
             d._run_record(get, self.owner, DAY, "A5")
+
+    def test_verified_owner_needs_readback_and_one_release_format(self):
+        self.step("publish", **self.publish_fixture())
+        self.rows["actions/runs/42"] = self.owner
+
+        def get(path):
+            if "/artifacts?" in path:
+                return dict(artifacts=self.products)
+            return self.rows[path[1:]]
+
+        for chip, legacy in (("A2", A5), ("A5", A2)):
+            other = dict(draft=False, tag_name=legacy + "-2")
+            for rows in ([other, self.release], [self.release, other]):
+                with self.assertRaisesRegex(d.CheckError, "Mixed"):
+                    d.public_status(get, rows, DAY, chip, details=True)
+            self.assertIsNotNone(
+                d.public_status(get, [self.release, dict(other, draft=True)], DAY, chip)
+            )
+            key = "actions/runs/42/attempts/1/jobs?per_page=100&page=1"
+            for jobs in (
+                [],
+                [dict(name="publish", conclusion="success", steps=[])],
+                [
+                    dict(name="plan", conclusion="success"),
+                    dict(name="build", conclusion="skipped"),
+                    dict(name="publish", conclusion="skipped"),
+                ],
+            ):
+                with patch.dict(self.rows, {key: dict(jobs=jobs)}):
+                    with self.assertRaises(d.CheckError):
+                        d.public_status(get, [self.release], DAY, chip)
+                    with self.assertRaises(d.CheckError):
+                        d._run_record(get, self.owner, DAY, chip)
 
     def test_duplicate_and_new_manual_version(self):
         args = self.publish_fixture()
