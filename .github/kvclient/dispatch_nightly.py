@@ -392,7 +392,7 @@ def check_release(api, release, day, chip, sequence, *, details=False):
         return {"status": "in_progress", **run_info(rid)}
     if row["status"] != "completed" or row["conclusion"] != "success":
         raise CheckError(f"Public Nightly run {rid} failed validation")
-    if joint and _phase(api, row) != "published":
+    if joint and _phase(_jobs(api, row), row) != "published":
         raise CheckError("Joint Nightly owner did not publish and read back its assets")
     return {"status": "already_published", "tag": tag, **run_info(rid)}
 
@@ -534,10 +534,24 @@ def matrix_products(histories, sequence, source):
     return evidence
 
 
-def _phase(api, row):
-    """Validate the actual publish and readback steps, including on a first run."""
+def _jobs(api, row):
     path = f"/actions/runs/{row['id']}/attempts/{row['run_attempt']}/jobs"
-    jobs = {j["name"]: j for j in pages(api, path, "jobs")}
+    jobs = {}
+    for job in pages(api, path, "jobs"):
+        if (
+            job["name"] in jobs
+            or job.get("run_id", row["id"]) != row["id"]
+            or job.get("run_attempt", row["run_attempt"]) != row["run_attempt"]
+            or job.get("head_sha", row["head_sha"]) != row["head_sha"]
+            or job.get("head_branch", row["head_branch"]) != row["head_branch"]
+        ):
+            raise CheckError("Duplicate or mismatched Nightly job")
+        jobs[job["name"]] = job
+    return jobs
+
+
+def _phase(jobs, row):
+    """Validate the actual publish and readback steps, including on a first run."""
     builds = [
         j["conclusion"]
         for k, j in jobs.items()
@@ -575,6 +589,50 @@ def _phase(api, row):
     return "workflow"
 
 
+def _batch_order(jobs, histories, attempt, number):
+    """A job label can identify a retry, never reserve a number or supply a product."""
+    labels = set()
+    for name, job in jobs.items():
+        if not name.startswith("build (") or job["conclusion"] == "skipped":
+            continue
+        match = re.fullmatch(r"build \(([a-z0-9-]+?)(?:-n([1-9][0-9]{0,2}))?\)", name)
+        if not match or match[1] not in histories:
+            raise CheckError("Unknown Nightly matrix job")
+        if attempt > 1 and number is None and match[2]:
+            # Without a fresh artifact, require the job's own run identity.
+            if not {"run_id", "run_attempt", "head_sha"} <= job.keys():
+                raise CheckError("Missing Nightly retry identity")
+        labels.add(int(match[2]) if match[2] else None)
+    if len(labels) > 1:
+        raise CheckError("Conflicting Nightly job labels")
+    label = next(iter(labels), None)
+    if number is not None:
+        if label is not None and label != number:
+            raise CheckError("Job label conflicts with the reserved Nightly number")
+        return number
+    if attempt == 1:
+        return None
+    if label is None:
+        raise CheckError("Cannot bind failed Nightly job to its previous plan")
+    # Failed before uploading any reservations. Compare only with this run's
+    # most recent evidenced plan, including partial retries of other targets.
+    prior = max((i for h in histories.values() for i in h if i < attempt), default=0)
+    if not prior:
+        return None
+    previous = [h[prior] for h in histories.values() if prior in h]
+    reserved = previous[0]["sequence"]
+    if (
+        label < reserved
+        or any(r["sequence"] != reserved for r in previous)
+        or len({r["prefix"] for r in previous}) != 1
+        or len({r["source"] for r in previous if "source" in r}) > 1
+    ):
+        raise CheckError("Cannot bind failed Nightly job to its previous plan")
+    # A higher label belongs to a fresh plan. Until it reserves the number,
+    # another run may legitimately publish it. Order this failure by time.
+    return reserved if label == reserved else None
+
+
 def _run_record(api, row, day, chip):
     rid, attempt = row["id"], row["run_attempt"]
     if row["status"] in IN_FLIGHT:
@@ -603,7 +661,7 @@ def _run_record(api, row, day, chip):
     if status == "success":
         if joint or not record:
             # A publish-only retry may reuse a product, a successful skip cannot.
-            phase = _phase(api, row)
+            phase = _phase(_jobs(api, row), row)
             if phase == "duplicate" and not items:
                 return None
             if phase != "published" or not attempts:
@@ -617,12 +675,14 @@ def _run_record(api, row, day, chip):
             raise CheckError("Missing product for successful Nightly")
         phase = "published"
     elif status != "in_progress":
-        phase = _phase(api, row)
+        jobs = _jobs(api, row)
+        phase = _phase(jobs, row)
         if not record and attempts and phase in ("publish", "readback"):
             record = attempts[max(attempts)]
     elif record and "product" in record:
         phase = "publish"
     n = record["sequence"] if record else None
+    rank = n
     if joint and status in ("failed", "cancelled"):
         # A partial retry may only have rebuilt a different platform. Never
         # use that platform's artifact as this site's, only its shared number.
@@ -631,15 +691,30 @@ def _run_record(api, row, day, chip):
             raise CheckError("Conflicting joint Nightly build numbers")
         if numbers:
             n = numbers.pop()
+        rank = _batch_order(jobs, histories, attempt, n) if phase == "build" else n
     source = record.get("source", record["prefix"]) if record else ""
     # Never order an old build by the later time of its publish-only retry.
     stamp = record.get("reserved_at") if record else None
-    if not stamp and (not record or attempt in attempts):
+    if joint and rank is not None:
+        # Use the batch's first attempt, not a site's later rebuild or readback.
+        assigned = [
+            (i, r.get("reserved_at"))
+            for h in histories.values()
+            for i, r in h.items()
+            if r["sequence"] == rank
+        ]
+        first = min(i for i, _ in assigned)
+        stamp = row["created_at"]
+        if first > 1:
+            stamp = min((t for i, t in assigned if i == first and t), default=stamp)
+    elif not stamp and (not record or attempt in attempts):
         stamp = row.get("run_started_at")
+        if joint and attempt > 1 and status != "in_progress" and not stamp:
+            raise CheckError("Missing start time for unnumbered Nightly retry")
     when = datetime.fromisoformat((stamp or row["created_at"]).replace("Z", "+00:00"))
     if not when.tzinfo:
         raise CheckError("Build time requires a timezone")
-    return when, dict(
+    return (when, rank), dict(
         **run_info(rid),
         chip=chip,
         business_date=day,
@@ -702,8 +777,9 @@ def _snapshot(api, chip, day, *, joint_request=False):
     )
     receipt, owner = public or (None, None)
     published = None
-    records = []
-    numbers = set()
+    active, unnumbered = [], []
+    numbered = {}
+    joint_seen = False
     seen = set()
     for row in pages(
         api,
@@ -745,32 +821,46 @@ def _snapshot(api, chip, day, *, joint_request=False):
             if not receipt or is_owner:
                 raise CheckError("No original publication for skipped run")
             continue
-        stamp, build = record
+        (stamp, rank), build = record
+        joint_seen |= batch_run(row)
         if is_owner:
             if build["status"] == "success":
                 published = _bind_public(build, receipt)
                 build = published.copy()
             else:
                 build["public_tag"] = receipt["tag"]
-        n = build["sequence"]
-        if n is not None:
-            if n in numbers:
-                raise CheckError("Two Nightly runs claimed the same build number")
-            numbers.add(n)
-        records.append(((stamp, row["id"]), build))
+        candidate = ((stamp, row["id"]), build)
+        if build["status"] == "in_progress":
+            active.append(candidate)
+        if rank is None:
+            unnumbered.append(candidate)
+        elif rank in numbered:
+            raise CheckError("Two Nightly runs claimed the same build number")
+        else:
+            numbered[rank] = candidate
     if owner and owner["id"] not in seen:
         raise CheckError("Original run missing from Actions history")
-    if not records:
+    if not numbered and not unnumbered:
         return "ready", None, None
 
     # Sequence outranks API order and retry timestamps. Pre-allocation failures
     # have no sequence. A newer one must not be hidden by an earlier success.
-    active = [r for r in records if r[1]["status"] == "in_progress"]
     if active:
         return "in_progress", max(active)[1], published
-    build = max(records)[1]
-    if build["sequence"] is not None:
-        build = max((r[1] for r in records), key=lambda b: b["sequence"] or 0)
+    if not numbered:
+        build = max(unnumbered)[1]
+    else:
+        (stamp, _), build = numbered[max(numbered)]
+        if unnumbered:
+            # An old retry must not hide a fresh plan failure after this batch.
+            # Preserve the original time/ID ordering for single-chip histories.
+            when, failure = max(unnumbered)
+            if joint_seen:
+                blocks = when[0] >= stamp
+            else:
+                blocks = when > max(numbered.values())[0]
+            if blocks:
+                build = failure
     if build["status"] == "success":
         if not published or build["run_id"] != published["run_id"]:
             raise CheckError("Latest product has no matching verified publication")

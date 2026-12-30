@@ -53,7 +53,7 @@ concurrency:
 
 env:
   KVCLIENT_DISPATCH_API: '3'
-  KVCLIENT_GUARD_SHA256: '98f61eb090ba9baeb3f87fee42efe4581ba034258fb3dff9398c5721fa3fcc18'
+  KVCLIENT_GUARD_SHA256: 'b8f9fb3ba8b19263295782f3edc55330b4f09c22adccc50392f4c2997ef09d6c'
   NIGHTLY_TRIGGER: ${{ vars.KVCLIENT_NIGHTLY_TRIGGER }}
   KVCLIENT_BASE_VERSION: '0.1.0'
 
@@ -378,7 +378,7 @@ jobs:
     needs: plan
     # inventory is deliberately skipped for every PR, preview and branch smoke test.
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
-    name: build (${{ matrix.target }})
+    name: build (${{ matrix.target }}${{ matrix.spec.build_type == 'nightly' && format('-n{0}', matrix.spec.sequence) || '' }})
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}

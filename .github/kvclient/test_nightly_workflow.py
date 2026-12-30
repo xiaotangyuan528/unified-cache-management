@@ -14,6 +14,7 @@ import unittest
 import urllib.parse
 import zipfile
 from contextlib import redirect_stdout
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -230,6 +231,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("!cancelled()", JOBS["build"]["if"])
         self.assertEqual(JOBS["build"]["strategy"]["fail-fast"], "false")
         self.assertEqual(WORKFLOW["env"]["KVCLIENT_GUARD_SHA256"], digest(HELPER))
+        self.assertEqual(
+            JOBS["build"]["name"],
+            "build (${{ matrix.target }}${{ matrix.spec.build_type == 'nightly' && format('-n{0}', matrix.spec.sequence) || '' }})",
+        )
         for job in ("build", "plan"):
             self.assertNotIn("write", JOBS[job]["permissions"].values())
         for job in ("inventory", "publish"):
@@ -568,7 +573,12 @@ class WorkflowTests(unittest.TestCase):
 
     def test_partial_failed_retry_keeps_one_batch_number_for_both_sites(self):
         self.publish_fixture()
-        failed = dict(self.owner, run_attempt=2, conclusion="failure")
+        failed = dict(
+            self.owner,
+            run_attempt=2,
+            conclusion="failure",
+            run_started_at="2026-12-28T02:00:00Z",
+        )
         jobs = [dict(name="build (a5-arm64-cp312)", conclusion="failure")]
 
         def get(path):
@@ -576,15 +586,24 @@ class WorkflowTests(unittest.TestCase):
                 return dict(jobs=jobs)
             return dict(artifacts=self.products)
 
+        with self.assertRaisesRegex(d.CheckError, "previous plan"):
+            d._run_record(get, failed, DAY, "A5")
+        jobs[0].update(
+            name="build (a5-arm64-cp312-n1)", run_id=42, run_attempt=2, head_sha=SHA
+        )
         for chip in ("A2", "A5"):
-            _, entry = d._run_record(get, failed, DAY, chip)
+            (_, rank), entry = d._run_record(get, failed, DAY, chip)
+            self.assertEqual(rank, 1)
             self.assertIsNone(entry["sequence"])
+            self.assertIsNone(entry["version"])
+            self.assertIsNone(entry["artifact_id"])
 
         def retry(target, n, aid):
             key = f"reservation-kvclient-nightly-{DAY}-{n}-{SDK[:12]}-{target}-arm64-cp312-42-try-2"
             return dict(self.products[0], name=key, id=aid)
 
         self.products.append(retry("a5", 1, 810))
+        jobs[0]["name"] = "build (a5-arm64-cp312)"
         for chip in ("A2", "A5"):
             _, entry = d._run_record(get, failed, DAY, chip)
             self.assertEqual((entry["sequence"], entry["phase"]), (1, "build"))
@@ -592,6 +611,158 @@ class WorkflowTests(unittest.TestCase):
         self.products.append(retry("a2", 2, 811))
         with self.assertRaisesRegex(d.CheckError, "Conflicting joint"):
             d._run_record(get, failed, DAY, "A2")
+
+    def test_joint_retry_order_is_independent_of_site_and_api_order(self):
+        # 001 failed, 002 was published, a later plan failed, then 001 retried.
+        self.env["SLOTS"] = json.dumps({DAY: 1})
+        self.step("publish", **self.publish_fixture())
+        self.owner.update(
+            created_at="2026-12-28T01:00:00Z", run_started_at="2026-12-28T01:01:00Z"
+        )
+        self.rows["actions/runs/42"] = self.owner
+        old = owner_run(41, d.BATCH, "schedule", DAY, SHA)
+        old.update(
+            created_at="2026-12-28T00:00:00Z",
+            run_started_at="2026-12-28T02:00:00Z",
+            run_attempt=2,
+            conclusion="failure",
+        )
+        new = owner_run(43, d.BATCH, "workflow_dispatch", DAY, SHA)
+        new.update(
+            created_at="2026-12-28T01:30:00Z",
+            run_started_at="2026-12-28T01:31:00Z",
+            conclusion="failure",
+        )
+        target = "a5-arm64-cp312"
+        jobs = [
+            dict(
+                name=f"build ({target}-n1)",
+                run_id=41,
+                run_attempt=2,
+                head_sha=SHA,
+                conclusion="failure",
+            )
+        ]
+
+        def reservation(attempt, n):
+            return dict(
+                id=810 + attempt,
+                name=f"reservation-kvclient-nightly-{DAY}-{n}-{SDK[:12]}-{target}-41-try-{attempt}",
+                workflow_run=dict(id=41, head_branch="develop", head_sha=SHA),
+                expired=False,
+                created_at=(
+                    "2026-12-28T00:03:00Z" if attempt == 1 else "2026-12-28T02:05:00Z"
+                ),
+            )
+
+        artifacts = {41: [reservation(1, 1)], 42: self.products, 43: []}
+        by_run = {
+            41: jobs,
+            42: [self.published_job],
+            43: [dict(name="plan", conclusion="failure")],
+        }
+
+        def get(path):
+            key = path.split("?")[0].lstrip("/")
+            if key == "releases":
+                return [self.release]
+            if key.endswith("/kvclient-wheel.yml/runs"):
+                return dict(workflow_runs=list(rows), total_count=len(rows))
+            for kind, data in (("artifacts", artifacts), ("jobs", by_run)):
+                if key.endswith("/" + kind):
+                    items = data[int(key.split("/")[2])]
+                    return {kind: items, "total_count": len(items)}
+            return self.rows[key]
+
+        def check(runs, status, expected_id=None):
+            nonlocal rows
+            for rows in permutations(runs):
+                for chip in ("A2", "A5"):
+                    with self.subTest(
+                        chip=chip, runs=[r["id"] for r in rows], expected=status
+                    ):
+                        state = d.nightly_status(get, chip=chip, day=DAY)
+                        self.assertEqual(state["status"], status, state["reason"])
+                        if expected_id:
+                            self.assertEqual(
+                                state["latest_build"]["run_id"], expected_id
+                            )
+
+        rows = ()
+        pair = [old, self.owner]
+        check(pair, "already_published", 42)
+        check(pair + [new], "failed", 43)
+        artifacts[41].append(reservation(2, 1))
+        check(pair + [new], "failed", 43)
+        with patch.dict(new, status="in_progress", conclusion=None):
+            check(pair + [new], "in_progress", 43)
+        with patch.dict(
+            self.owner, run_attempt=2, run_started_at="2026-12-28T16:05:00Z"
+        ):
+            check(pair + [new], "failed", 43)
+        artifacts[41].pop()
+        with patch.dict(
+            old, run_started_at="2026-12-28T16:00:00Z", conclusion="cancelled"
+        ):
+            check(pair, "already_published", 42)
+        with patch.dict(
+            new,
+            run_started_at=self.owner["created_at"],
+            created_at=self.owner["created_at"],
+        ):
+            check(pair + [new], "failed", 43)
+        with patch.dict(
+            new, run_started_at=old["created_at"], created_at=old["created_at"]
+        ):
+            check(pair + [new], "already_published", 42)
+        # A new plan can fail before it reserves any number. A later run is
+        # allowed to actually reserve and publish that same planned number.
+        with patch.dict(jobs[0], name=f"build ({target}-n2)"):
+            for previous in ([], artifacts[41]):
+                with patch.dict(artifacts, {41: previous}):
+                    with patch.dict(
+                        old,
+                        run_started_at="2026-12-28T00:50:00Z",
+                        conclusion="cancelled",
+                    ):
+                        check(pair, "already_published", 42)
+                    check(pair, "failed", 41)
+                    state = d.nightly_status(get, chip="A5", day=DAY)
+                    self.assertEqual(state["status"], "failed")
+                    self.assertIsNone(state["latest_build"]["sequence"])
+        with patch.dict(artifacts, {41: [reservation(1, 3)]}):
+            check(pair, "unknown")
+        for missing in ("run_id", "run_attempt", "head_sha"):
+            incomplete = jobs[0].copy()
+            incomplete.pop(missing)
+            with patch.dict(by_run, {41: [incomplete]}):
+                check(pair, "unknown")
+        for mismatch in (
+            {"run_id": 42},
+            {"run_attempt": 1},
+            {"head_sha": "0" * 40},
+            {"head_branch": "unexpected"},
+            {"name": "build (other-target-n1)"},
+        ):
+            with patch.dict(jobs[0], mismatch):
+                check(pair, "unknown")
+        with patch.dict(
+            by_run,
+            {
+                41: jobs
+                + [
+                    dict(
+                        jobs[0], name="build (a2-arm64-cp312-n3)", conclusion="success"
+                    )
+                ]
+            },
+        ):
+            check(pair, "unknown")
+        with patch.dict(jobs[0], name=f"build ({target}-n3)"):
+            check(pair, "failed", 41)
+            artifacts[41].append(reservation(2, 3))
+            check(pair, "failed", 41)
+        check(pair, "unknown")
 
     def test_oversize_and_corrupt_wheel(self):
         args = self.publish_fixture()
@@ -787,6 +958,8 @@ class WorkflowTests(unittest.TestCase):
             key = "actions/runs/42/attempts/1/jobs?per_page=100&page=1"
             for jobs in (
                 [],
+                [dict(name="publish", conclusion="failure"), self.published_job],
+                [self.published_job, self.published_job],
                 [dict(name="publish", conclusion="success", steps=[])],
                 [
                     dict(name="plan", conclusion="success"),
