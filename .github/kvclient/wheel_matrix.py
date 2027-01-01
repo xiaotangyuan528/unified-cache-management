@@ -36,7 +36,7 @@ def expand(policy, base, selected, selector):
             spec["cuda"] = {"CU130": "13.0", "CU132": "13.2"}[chip]
         else:
             spec.update(
-                cann="9.1.0", ucm_register_pin=True, kv_client_register_pin=chip != "A5"
+                cann="9.1.0", ucm_register_pin=True, kv_client_register_pin=False
             )
         label = "pr-{pr_number}-{pr_mode}".format(**spec) if group == "pr" else group
         name = f"kvclient-{label}-{base['source_sha'][:12]}-{key}-{base['run_id']}"

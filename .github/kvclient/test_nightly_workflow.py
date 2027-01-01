@@ -345,7 +345,7 @@ class WorkflowTests(unittest.TestCase):
             )
             self.assertEqual(spec["providers"], dict(compiled=["FAKE"], validated=[]))
             if spec["chip"].startswith("A"):
-                self.assertIs(spec["kv_client_register_pin"], spec["chip"] != "A5")
+                self.assertIs(spec["kv_client_register_pin"], False)
                 self.assertIs(spec["ucm_register_pin"], True)
                 self.assertEqual(
                     spec["runtime"],
@@ -356,6 +356,7 @@ class WorkflowTests(unittest.TestCase):
             else:
                 self.assertEqual(spec["runtime"], "cuda")
                 self.assertNotIn("ucm_register_pin", spec)
+                self.assertNotIn("kv_client_register_pin", spec)
             self.assertRegex(job["image"], "@sha256:[0-9a-f]{64}$")
         for request in ("A2", "A5", "all"):
             self.dispatch(request)
