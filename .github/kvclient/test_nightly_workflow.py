@@ -345,7 +345,7 @@ class WorkflowTests(unittest.TestCase):
             )
             self.assertEqual(spec["providers"], dict(compiled=["FAKE"], validated=[]))
             if spec["chip"].startswith("A"):
-                self.assertIs(spec["kv_client_register_pin"], spec["chip"] != "A5")
+                self.assertIs(spec["kv_client_register_pin"], spec["chip"] == "A3")
                 self.assertIs(spec["ucm_register_pin"], True)
                 self.assertEqual(
                     spec["runtime"],

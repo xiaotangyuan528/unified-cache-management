@@ -53,7 +53,7 @@ cp -a --no-preserve=ownership /src/. .
 if [[ "$KIND" != pr ]]; then
   "$py" -I /control/prepare_runtime.py
 fi
-if [[ "$PLATFORM" == ascend-a5 ]]; then
+if [[ "$PLATFORM" == ascend || "$PLATFORM" == ascend-a5 ]]; then
   # Only kv_buffer_runtime changes host registration. UCM keeps its default.
   pin_dir="$(mktemp -d)"
   printf '%s\n' 'set(CMAKE_PROJECT_unified-cache-management_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/kv-pin.cmake")' > "$pin_dir/toolchain.cmake"

@@ -655,7 +655,7 @@ jobs:
           marker = (f"Source: https://github.com/{spec['source_repository']}/commit/{spec['source_sha']}\n"
                     f"Workflow: {sha}\nRun: https://github.com/{repo}/actions/runs/{run}\n"
                     "10 Wheels verified in isolated containers. No device tests.\n"
-                    "A5: UCM registration PIN on, KV Client PIN off.\n"
+                    "A2/A5: UCM registration PIN on, KV Client PIN off.\n"
                     f"KV selector patch: {targets[0]['spec']['selector']['patch_sha256'] or 'not applied'}\n")
           layouts = policy["targets"](version)
           for target in targets:

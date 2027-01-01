@@ -34,7 +34,7 @@ abi_tag = spec["python_abi"]
 kv_pin = spec.get("kv_client_register_pin")
 if cann:
     check(
-        kv_pin is (spec["chip"] != "A5") and spec["ucm_register_pin"] is True,
+        kv_pin is (spec["chip"] == "A3") and spec["ucm_register_pin"] is True,
         "target and host registration mode agree",
     )
 libs = (
